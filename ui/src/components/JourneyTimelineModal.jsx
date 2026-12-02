@@ -874,18 +874,30 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
             <div style={{ display: 'flex', gap: '14px', alignItems: 'flex-start' }}>
               {/* Main Active Face Crop with Delete Option */}
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-                <div style={{
-                  width: '84px',
-                  height: '84px',
-                  borderRadius: '10px',
-                  overflow: 'hidden',
-                  border: '2px solid #0284c7',
-                  backgroundColor: '#e2e8f0',
-                  boxShadow: '0 2px 6px rgba(2,132,199,0.15)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}>
+                <div
+                  onClick={() => {
+                    if (!activeCrop) return;
+                    const src = activeCrop.startsWith('data:') ? activeCrop : `data:image/jpeg;base64,${activeCrop}`;
+                    setPreviewImg({
+                      src,
+                      title: `${empName} • Face Biometrics (Angle ${selectedCropIdx + 1}/${crops.length})`,
+                      meta: journey?.department || 'Biometric Profile Angle'
+                    });
+                  }}
+                  title={activeCrop ? 'Click to enlarge face biometric' : undefined}
+                  style={{
+                    width: '84px',
+                    height: '84px',
+                    borderRadius: '10px',
+                    overflow: 'hidden',
+                    border: '2px solid #0284c7',
+                    backgroundColor: '#e2e8f0',
+                    boxShadow: '0 2px 6px rgba(2,132,199,0.15)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: activeCrop ? 'pointer' : 'default'
+                  }}>
                   {activeCrop ? (
                     <img
                       src={activeCrop.startsWith('data:') ? activeCrop : `data:image/jpeg;base64,${activeCrop}`}
@@ -1014,19 +1026,31 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
             </div>
 
             <div style={{ display: 'flex', gap: '14px', alignItems: 'center' }}>
-              <div style={{
-                width: '84px',
-                height: '84px',
-                borderRadius: '10px',
-                overflow: 'hidden',
-                border: '2px solid #16a34a',
-                backgroundColor: '#e2e8f0',
-                flexShrink: 0,
-                boxShadow: '0 2px 6px rgba(22,163,74,0.15)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center'
-              }}>
+              <div
+                onClick={() => {
+                  if (!bodyPhoto) return;
+                  const src = bodyPhoto.startsWith('data:') ? bodyPhoto : `data:image/jpeg;base64,${bodyPhoto}`;
+                  setPreviewImg({
+                    src,
+                    title: `${journey?.last_camera_name || 'Staff Inbound Entry'} • Torso / Outfit Footage`,
+                    meta: journey?.last_seen_time || formatTimeIST(journey?.last_seen) || ''
+                  });
+                }}
+                title={bodyPhoto ? 'Click to enlarge CCTV torso / outfit capture' : undefined}
+                style={{
+                  width: '84px',
+                  height: '84px',
+                  borderRadius: '10px',
+                  overflow: 'hidden',
+                  border: '2px solid #16a34a',
+                  backgroundColor: '#e2e8f0',
+                  flexShrink: 0,
+                  boxShadow: '0 2px 6px rgba(22,163,74,0.15)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: bodyPhoto ? 'pointer' : 'default'
+                }}>
                 {bodyPhoto ? (
                   <img
                     src={bodyPhoto.startsWith('data:') ? bodyPhoto : `data:image/jpeg;base64,${bodyPhoto}`}

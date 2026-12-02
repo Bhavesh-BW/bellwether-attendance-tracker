@@ -82,7 +82,7 @@ export default function App() {
         fetch(`/api/kpis?range=${encodeURIComponent(reqRange)}&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/cameras?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/traffic-trend?range=${encodeURIComponent(reqRange)}&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-        fetch(`/api/visitors?limit=250&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
+        fetch(`/api/visitors?limit=100&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/watchlist?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/alerts?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/orgs?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)

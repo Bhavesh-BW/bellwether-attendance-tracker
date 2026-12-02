@@ -117,7 +117,13 @@ export default function EmployeeRegistry({
   const [ledgerSearch, setLedgerSearch] = useState('');
   const [ledgerDeptFilter, setLedgerDeptFilter] = useState('all');
   const [ledgerStatusFilter, setLedgerStatusFilter] = useState('all'); // 'all', 'on_duty', 'checked_out', 'absent'
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [absentAwayPage, setAbsentAwayPage] = useState(1);
+  const [extendedPage, setExtendedPage] = useState(1);
+  const [watchlistPage, setWatchlistPage] = useState(1);
+  const [zonePage, setZonePage] = useState(1);
   const ledgerDataRef = useRef(null);
+  const prevLedgerQueryRef = useRef('');
 
   // Sub-tab state for Absent from Premises View
   const [absentSubTab, setAbsentSubTab] = useState('currently_away'); // 'currently_away' | 'extended_log'
@@ -489,7 +495,7 @@ export default function EmployeeRegistry({
       setLedgerSyncing(true);
     }
     try {
-      let url = `/api/attendance/ledger?org_id=${encodeURIComponent(activeOrgId || '')}&_t=${Date.now()}`;
+      let url = `/api/attendance/ledger?org_id=${encodeURIComponent(activeOrgId || '')}&paginated=1&page=${ledgerPage}&page_size=${PAGE_SIZE}&status=${encodeURIComponent(ledgerStatusFilter)}&dept=${encodeURIComponent(ledgerDeptFilter)}&search=${encodeURIComponent(ledgerSearch)}&_t=${Date.now()}`;
       if (activeSection === 'absent' && absentSubTab === 'extended_log' && absencePeriod !== 'today') {
         url += `&period=${encodeURIComponent(absencePeriod)}`;
         if (absencePeriod === 'custom') {
@@ -512,12 +518,29 @@ export default function EmployeeRegistry({
         setLedgerSyncing(false);
       }
     }
-  }, [ledgerDate, activeOrgId, activeSection, absentSubTab, absencePeriod, absenceCustomStart, absenceCustomEnd]);
+  }, [ledgerDate, activeOrgId, activeSection, absentSubTab, absencePeriod, absenceCustomStart, absenceCustomEnd, ledgerPage, ledgerStatusFilter, ledgerDeptFilter, ledgerSearch]);
 
-  // Reload with loading spinner whenever shift date or active organization changes
   useEffect(() => {
-    fetchLedger(false);
-  }, [fetchLedger]);
+    setLedgerPage(1);
+  }, [ledgerDate, ledgerStatusFilter, ledgerDeptFilter, ledgerSearch, activeOrgId]);
+
+  useEffect(() => {
+    setLedgerData(null);
+    prevLedgerQueryRef.current = '';
+  }, [activeOrgId]);
+
+  // Lazy-load server-paginated ledger only when Ledger or Absent tab is active (debounced for search)
+  useEffect(() => {
+    if (activeSection !== 'ledger' && activeSection !== 'absent') return;
+    const qKey = `${activeOrgId}|${ledgerDate}|${ledgerPage}|${ledgerStatusFilter}|${ledgerDeptFilter}|${ledgerSearch}|${activeSection}|${absentSubTab}|${absencePeriod}|${absenceCustomStart}|${absenceCustomEnd}`;
+    const isQueryChange = prevLedgerQueryRef.current !== qKey;
+    prevLedgerQueryRef.current = qKey;
+    const delay = isQueryChange && ledgerSearch.trim() ? 160 : 0;
+    const timer = setTimeout(() => {
+      fetchLedger(!isQueryChange && Boolean(ledgerDataRef.current));
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [fetchLedger, activeSection, activeOrgId, ledgerDate, ledgerPage, ledgerStatusFilter, ledgerDeptFilter, ledgerSearch, absentSubTab, absencePeriod, absenceCustomStart, absenceCustomEnd]);
 
   // Silent background refresh when sightings update, keeping UI completely stable without flicker
   useEffect(() => {
@@ -645,11 +668,11 @@ export default function EmployeeRegistry({
   }, [visitors]);
 
   const ledgerEnrolledCount = useMemo(() => {
-    return (ledgerData?.employees || []).filter(e => e.is_enrolled).length;
+    return ledgerData?.counts?.enrolled ?? ledgerData?.summary?.total_enrolled ?? (ledgerData?.employees || []).filter(e => e.is_enrolled).length;
   }, [ledgerData]);
 
   const ledgerAutoCount = useMemo(() => {
-    return (ledgerData?.employees || []).filter(e => !e.is_enrolled).length;
+    return ledgerData?.counts?.auto ?? (ledgerData?.employees || []).filter(e => !e.is_enrolled).length;
   }, [ledgerData]);
 
   const watchlistIds = useMemo(() => {
@@ -804,6 +827,9 @@ export default function EmployeeRegistry({
   const [notice, setNotice] = useState(null);
   const [page, setPage] = useState(1);
   const PAGE_SIZE = 15;
+  const [serverPageData, setServerPageData] = useState(null);
+  const [serverPageLoading, setServerPageLoading] = useState(false);
+  const serverReqRef = useRef(0);
 
   const showNotice = (msg, ok = true) => {
     setNotice({ msg, ok });
@@ -1064,8 +1090,166 @@ export default function EmployeeRegistry({
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const paged = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
+  // Derived paginated slices & resets for Ledger, Absent, Watchlist, and Zone Intrusion tabs
+  const ledgerTotal = ledgerData?.total ?? filteredLedgerEmployees.length;
+  const ledgerTotalPages = ledgerData?.total_pages ?? Math.max(1, Math.ceil(ledgerTotal / PAGE_SIZE));
+  const pagedLedgerEmployees = useMemo(() => {
+    if (!ledgerData?.employees) return [];
+    if (typeof ledgerData.total === 'number') return ledgerData.employees;
+    return filteredLedgerEmployees.slice((ledgerPage - 1) * PAGE_SIZE, ledgerPage * PAGE_SIZE);
+  }, [ledgerData, filteredLedgerEmployees, ledgerPage]);
+
+  const absentAwayTotalPages = Math.max(1, Math.ceil(filteredAbsent.length / PAGE_SIZE));
+  const pagedAbsent = useMemo(
+    () => filteredAbsent.slice((absentAwayPage - 1) * PAGE_SIZE, absentAwayPage * PAGE_SIZE),
+    [filteredAbsent, absentAwayPage]
+  );
+
+  const extendedTotalPages = Math.max(1, Math.ceil(filteredExtended.length / PAGE_SIZE));
+  const pagedExtended = useMemo(
+    () => filteredExtended.slice((extendedPage - 1) * PAGE_SIZE, extendedPage * PAGE_SIZE),
+    [filteredExtended, extendedPage]
+  );
+
+  const watchlistTotalPages = Math.max(1, Math.ceil(filteredWatchlist.length / PAGE_SIZE));
+  const pagedWatchlist = useMemo(
+    () => filteredWatchlist.slice((watchlistPage - 1) * PAGE_SIZE, watchlistPage * PAGE_SIZE),
+    [filteredWatchlist, watchlistPage]
+  );
+
+  const zoneTotalPages = Math.max(1, Math.ceil(filteredZoneIntrusions.length / PAGE_SIZE));
+  const pagedZoneIntrusions = useMemo(
+    () => filteredZoneIntrusions.slice((zonePage - 1) * PAGE_SIZE, zonePage * PAGE_SIZE),
+    [filteredZoneIntrusions, zonePage]
+  );
+
+  useEffect(() => { setAbsentAwayPage(1); }, [deptFilter, absentFilter, search, absentSubTab, activeOrgId]);
+  useEffect(() => { setExtendedPage(1); }, [extendedStatusFilter, absencePolicyFilter, absenceDurationFilter, deptFilter, extendedSearch, absencePeriod, absentSubTab, activeOrgId]);
+  useEffect(() => { setWatchlistPage(1); }, [watchlistSearch, activeSection, activeOrgId]);
+  useEffect(() => { setZonePage(1); }, [zoneDateFilter, zoneStatusFilter, zoneCameraFilter, zoneSearch, activeSection, activeOrgId]);
+
+  // Clamp page indices if list shrinks after actions
+  useEffect(() => { if (absentAwayPage > absentAwayTotalPages) setAbsentAwayPage(absentAwayTotalPages); }, [absentAwayPage, absentAwayTotalPages]);
+  useEffect(() => { if (extendedPage > extendedTotalPages) setExtendedPage(extendedTotalPages); }, [extendedPage, extendedTotalPages]);
+  useEffect(() => { if (watchlistPage > watchlistTotalPages) setWatchlistPage(watchlistTotalPages); }, [watchlistPage, watchlistTotalPages]);
+  useEffect(() => { if (zonePage > zoneTotalPages) setZonePage(zoneTotalPages); }, [zonePage, zoneTotalPages]);
+
+  const renderPaginationFooter = (curPage, setCurPage, totItems, totPages, accentColor = '#0284c7') => {
+    if (!totItems || totItems <= 0) return null;
+    const safePages = Math.max(1, totPages || 1);
+    const safePage = Math.min(Math.max(1, curPage), safePages);
+    const winStart = Math.max(1, Math.min(safePage - 2, safePages - 4));
+    const winEnd = Math.min(safePages, winStart + 4);
+    const btns = [];
+    if (winStart > 1) {
+      btns.push(
+        <button key={1} type="button" onClick={() => setCurPage(1)}
+          style={{ minWidth: '28px', height: '28px', padding: '0 6px', borderRadius: '5px', border: '1px solid #e2e8f0', fontSize: '11px', fontWeight: '700', cursor: 'pointer', backgroundColor: '#fff', color: '#475569' }}>1</button>
+      );
+      if (winStart > 2) btns.push(<span key="e1" style={{ fontSize: '11px', color: '#94a3b8' }}>...</span>);
+    }
+    for (let p = winStart; p <= winEnd; p++) {
+      btns.push(
+        <button
+          key={p}
+          type="button"
+          onClick={() => setCurPage(p)}
+          style={{
+            minWidth: '28px', height: '28px', padding: '0 6px', borderRadius: '5px',
+            border: safePage === p ? 'none' : '1px solid #e2e8f0',
+            fontSize: '11px', fontWeight: '700', cursor: 'pointer',
+            backgroundColor: safePage === p ? accentColor : '#fff',
+            color: safePage === p ? '#fff' : '#475569',
+            boxShadow: safePage === p ? '0 1px 2px rgba(0,0,0,0.2)' : 'none'
+          }}>
+          {p}
+        </button>
+      );
+    }
+    if (winEnd < safePages) {
+      if (winEnd < safePages - 1) btns.push(<span key="e2" style={{ fontSize: '11px', color: '#94a3b8' }}>...</span>);
+      btns.push(
+        <button key={safePages} type="button" onClick={() => setCurPage(safePages)}
+          style={{ minWidth: '28px', height: '28px', padding: '0 6px', borderRadius: '5px', border: '1px solid #e2e8f0', fontSize: '11px', fontWeight: '700', cursor: 'pointer', backgroundColor: '#fff', color: '#475569' }}>{safePages}</button>
+      );
+    }
+
+    return (
+      <div style={{ padding: '12px 20px', borderTop: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#fafbfc', flexWrap: 'wrap', gap: '8px' }}>
+        <span style={{ fontSize: '11px', color: '#64748b' }}>
+          Showing {((safePage - 1) * PAGE_SIZE + 1).toLocaleString()}–{Math.min(safePage * PAGE_SIZE, totItems).toLocaleString()} of {totItems.toLocaleString()} (Page {safePage.toLocaleString()}/{safePages.toLocaleString()})
+        </span>
+        <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+          <button
+            type="button"
+            onClick={() => setCurPage(p => Math.max(1, p - 1))}
+            disabled={safePage === 1}
+            style={{ padding: '4px 10px', borderRadius: '5px', border: '1px solid #e2e8f0', backgroundColor: '#fff', fontSize: '11px', fontWeight: '600', cursor: safePage === 1 ? 'default' : 'pointer', opacity: safePage === 1 ? 0.4 : 1, color: '#334155' }}>
+            ← Prev
+          </button>
+          {btns}
+          <button
+            type="button"
+            onClick={() => setCurPage(p => Math.min(safePages, p + 1))}
+            disabled={safePage >= safePages}
+            style={{ padding: '4px 10px', borderRadius: '5px', border: '1px solid #e2e8f0', backgroundColor: '#fff', fontSize: '11px', fontWeight: '600', cursor: safePage >= safePages ? 'default' : 'pointer', opacity: safePage >= safePages ? 0.4 : 1, color: '#334155' }}>
+            Next →
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   // Reset page when filters change
-  useEffect(() => { setPage(1); }, [search, deptFilter, statusFilter, activeSection, absentFilter]);
+  useEffect(() => { setPage(1); }, [search, deptFilter, statusFilter, activeSection, absentFilter, activeOrgId]);
+
+  const prevServerQueryRef = useRef('');
+
+  // Clear cached server page immediately on org switch so stale org counts don't flash
+  useEffect(() => {
+    prevServerQueryRef.current = '';
+    setServerPageData(null);
+  }, [activeOrgId]);
+
+  // Fetch true org-wide paginated employees (no 250-record cap) for Employee Details & Auto-Enrolled tabs
+  useEffect(() => {
+    if (activeSection !== 'details' && activeSection !== 'auto_enroll') return;
+    const reqId = ++serverReqRef.current;
+    const controller = new AbortController();
+    const orgParam = encodeURIComponent(activeOrgId || 'bellwether');
+    const queryKey = `${orgParam}|${page}|${search}|${statusFilter}|${deptFilter}|${sortBy}|${activeSection}`;
+    const isQueryChange = prevServerQueryRef.current !== queryKey;
+    prevServerQueryRef.current = queryKey;
+    const delay = isQueryChange && search.trim() ? 160 : 0;
+
+    const timer = setTimeout(async () => {
+      if (isQueryChange) {
+        setServerPageLoading(true);
+      }
+      try {
+        const url = `/api/visitors?paginated=1&org_id=${orgParam}&page=${page}&page_size=${PAGE_SIZE}&search=${encodeURIComponent(search)}&status=${encodeURIComponent(statusFilter)}&dept=${encodeURIComponent(deptFilter)}&sort=${encodeURIComponent(sortBy)}&section=${encodeURIComponent(activeSection)}&_t=${Date.now()}`;
+        const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (reqId === serverReqRef.current && data && Array.isArray(data.items)) {
+          setServerPageData(data);
+        }
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          console.warn('Paginated employee fetch error:', err);
+        }
+      } finally {
+        if (reqId === serverReqRef.current) {
+          setServerPageLoading(false);
+        }
+      }
+    }, delay);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeOrgId, page, search, statusFilter, deptFilter, sortBy, activeSection, visitors]);
 
   const deptCounts = useMemo(() => {
     const c = {};
@@ -1075,6 +1259,15 @@ export default function EmployeeRegistry({
     });
     return c;
   }, [visitors]);
+
+  const displayAllCount = serverPageData?.counts?.all ?? visitors.length;
+  const displayEnrolledCount = serverPageData?.counts?.enrolled ?? enrolledStaffCount;
+  const displayAutoCount = serverPageData?.counts?.auto ?? autoEnrolledStaff.length;
+  const displayBlacklistedCount = serverPageData?.counts?.blacklisted ?? blacklistedStaffCount;
+  const displayDeptEntries = serverPageData?.departments ?? Object.entries(deptCounts).sort((a, b) => b[1] - a[1]);
+  const displayTotal = serverPageData ? serverPageData.total : filtered.length;
+  const displayTotalPages = serverPageData ? serverPageData.total_pages : totalPages;
+  const displayPaged = serverPageData ? serverPageData.items : paged;
 
   const startEdit = (v, e) => {
     if (e) e.stopPropagation();
@@ -1256,7 +1449,7 @@ export default function EmployeeRegistry({
               color: activeSection === 'ledger' ? '#0f766e' : '#0f766e',
               boxShadow: activeSection === 'ledger' ? '0 1px 2px rgba(0,0,0,0.1)' : 'none'
             }}>
-              {ledgerData?.employees?.length ?? visitors.length}
+              {ledgerData?.summary?.total_staff ?? ledgerData?.employees?.length ?? displayAllCount}
             </span>
           </button>
 
@@ -1330,7 +1523,7 @@ export default function EmployeeRegistry({
               color: activeSection === 'auto_enroll' ? '#d97706' : '#92400e',
               boxShadow: activeSection === 'auto_enroll' ? '0 1px 2px rgba(0,0,0,0.1)' : 'none'
             }}>
-              {autoEnrolledStaff.length}
+              {displayAutoCount}
             </span>
           </button>
 
@@ -1926,7 +2119,7 @@ export default function EmployeeRegistry({
                 <span style={{ fontSize: '20px' }}>📋</span>
                 <div>
                   <div style={{ fontSize: '13px', fontWeight: '800', color: '#92400e' }}>
-                    Auto-Enrolled Visitor Profiles ({autoEnrolledStaff.length} Detected)
+                    Auto-Enrolled Visitor Profiles ({displayAutoCount} Detected)
                   </div>
                   <div style={{ fontSize: '12px', color: '#b45309' }}>
                     {autoEnrollEnabled
@@ -1972,12 +2165,12 @@ export default function EmployeeRegistry({
             {/* Status Filter Pills */}
             <div style={{ display: 'flex', backgroundColor: '#f1f5f9', borderRadius: '8px', padding: '3px', gap: '2px', flexWrap: 'wrap' }}>
               {[
-                ['all', `All (${activeSection === 'auto_enroll' ? autoEnrolledStaff.length : visitors.length})`],
-                ['enrolled', `Enrolled (${enrolledStaffCount})`],
-                ['auto', `Auto ID (${autoEnrolledStaff.length})`],
+                ['all', `All (${(activeSection === 'auto_enroll' ? displayAutoCount : displayAllCount).toLocaleString()})`],
+                ['enrolled', `Enrolled (${displayEnrolledCount.toLocaleString()})`],
+                ['auto', `Auto ID (${displayAutoCount.toLocaleString()})`],
                 ['in_hospital', 'On Duty'],
                 ['checked_out', 'Checked Out'],
-                ['blacklisted', `🚨 Blacklisted (${blacklistedStaffCount})`]
+                ['blacklisted', `🚨 Blacklisted (${displayBlacklistedCount.toLocaleString()})`]
               ].map(([id, label]) => (
                 <button key={id} onClick={() => setStatusFilter(id)}
                   style={{ padding: '3px 10px', borderRadius: '5px', border: 'none', fontSize: '11px', fontWeight: '700', cursor: 'pointer',
@@ -1993,8 +2186,8 @@ export default function EmployeeRegistry({
             <select value={deptFilter} onChange={e => setDeptFilter(e.target.value)}
               style={{ padding: '6px 10px', borderRadius: '7px', border: '1px solid #e2e8f0', fontSize: '12px', backgroundColor: '#fff', color: '#334155', outline: 'none', cursor: 'pointer' }}>
               <option value="all">All Departments</option>
-              {Object.entries(deptCounts).sort((a, b) => b[1] - a[1]).map(([d, c]) => (
-                <option key={d} value={d}>{d} ({c})</option>
+              {displayDeptEntries.map(([d, c]) => (
+                <option key={d} value={d}>{d} ({c.toLocaleString()})</option>
               ))}
             </select>
 
@@ -2010,7 +2203,7 @@ export default function EmployeeRegistry({
               </select>
             </div>
 
-            {(activeSection === 'auto_enroll' || statusFilter === 'auto') && autoEnrolledStaff.length > 0 && (
+            {(activeSection === 'auto_enroll' || statusFilter === 'auto') && displayAutoCount > 0 && (
               <button
                 type="button"
                 onClick={handleDeleteAllAutoEnrolled}
@@ -2035,12 +2228,12 @@ export default function EmployeeRegistry({
                   <polyline points="3 6 5 6 21 6"></polyline>
                   <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
                 </svg>
-                Delete All Auto-IDs ({autoEnrolledStaff.length})
+                Delete All Auto-IDs ({displayAutoCount.toLocaleString()})
               </button>
             )}
 
             <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
-              {isLoading && (
+              {(isLoading || serverPageLoading) && (
                 <span style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -2058,7 +2251,7 @@ export default function EmployeeRegistry({
                 </span>
               )}
               <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '600' }}>
-                {filtered.length} employees · Page {page}/{totalPages}
+                {displayTotal.toLocaleString()} employees · Page {page}/{displayTotalPages}
               </span>
             </div>
           </div>
@@ -2074,9 +2267,9 @@ export default function EmployeeRegistry({
                 </tr>
               </thead>
               <tbody>
-                {isLoading && visitors.length === 0 ? (
+                {(isLoading || serverPageLoading) && displayPaged.length === 0 ? (
                   <tr>
-                    <td colSpan="9" style={{ padding: '44px 20px', textAlign: 'center' }}>
+                    <td colSpan="10" style={{ padding: '44px 20px', textAlign: 'center' }}>
                       <LoadingSpinner
                         size={30}
                         layout="stacked"
@@ -2085,9 +2278,9 @@ export default function EmployeeRegistry({
                       />
                     </td>
                   </tr>
-                ) : paged.length === 0 ? (
+                ) : displayPaged.length === 0 ? (
                   <tr><td colSpan="10" style={{ padding: '32px', textAlign: 'center', color: '#94a3b8' }}>No employees match the current filter.</td></tr>
-                ) : paged.map((v, idx) => {
+                ) : displayPaged.map((v, idx) => {
                   const isEnrolled = Boolean(v.is_enrolled);
                   const isCheckedOut = Boolean(v.today_check_in && (v.today_status === 'CHECKED OUT' || v.is_checkout_verified));
                   const isOnDuty = Boolean(v.today_check_in && !isCheckedOut);
@@ -2467,7 +2660,7 @@ export default function EmployeeRegistry({
               </tbody>
             </table>
             <LoadingOverlay
-              visible={isLoading && visitors.length > 0}
+              visible={serverPageLoading && displayPaged.length > 0}
               spinnerSize={28}
               message="Refreshing employee records..."
               subtext="Fetching latest data from database"
@@ -2475,42 +2668,7 @@ export default function EmployeeRegistry({
           </div>
 
           {/* Pagination Footer */}
-          {totalPages > 1 && (
-            <div style={{ padding: '12px 20px', borderTop: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#fafbfc' }}>
-              <span style={{ fontSize: '11px', color: '#64748b' }}>
-                Showing {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, filtered.length)} of {filtered.length}
-              </span>
-              <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-                <button
-                  onClick={() => setPage(p => Math.max(1, p - 1))}
-                  disabled={page === 1}
-                  style={{ padding: '4px 10px', borderRadius: '5px', border: '1px solid #e2e8f0', backgroundColor: '#fff', fontSize: '11px', fontWeight: '600', cursor: page === 1 ? 'default' : 'pointer', opacity: page === 1 ? 0.4 : 1, color: '#334155' }}>
-                  ← Prev
-                </button>
-                {Array.from({ length: Math.min(5, totalPages) }, (_, i) => {
-                  const p = i + 1;
-                  return (
-                    <button
-                      key={p}
-                      onClick={() => setPage(p)}
-                      style={{ width: '28px', height: '28px', borderRadius: '5px', border: 'none', fontSize: '11px', fontWeight: '700', cursor: 'pointer',
-                        backgroundColor: page === p ? '#0284c7' : '#fff',
-                        color: page === p ? '#fff' : '#475569',
-                        boxShadow: page === p ? '0 1px 2px rgba(2,132,199,0.3)' : 'none' }}>
-                      {p}
-                    </button>
-                  );
-                })}
-                {totalPages > 5 && <span style={{ fontSize: '11px', color: '#94a3b8' }}>...</span>}
-                <button
-                  onClick={() => setPage(p => Math.min(totalPages, p + 1))}
-                  disabled={page === totalPages}
-                  style={{ padding: '4px 10px', borderRadius: '5px', border: '1px solid #e2e8f0', backgroundColor: '#fff', fontSize: '11px', fontWeight: '600', cursor: page === totalPages ? 'default' : 'pointer', opacity: page === totalPages ? 0.4 : 1, color: '#334155' }}>
-                  Next →
-                </button>
-              </div>
-            </div>
-          )}
+          {renderPaginationFooter(page, setPage, displayTotal, displayTotalPages, '#0284c7')}
         </>
       )}
 
@@ -2636,15 +2794,15 @@ export default function EmployeeRegistry({
               {/* Status Filters */}
               <div style={{ display: 'flex', gap: '4px', backgroundColor: '#f1f5f9', padding: '3px', borderRadius: '8px' }}>
                 {[
-                  ['all', `All (${ledgerData?.employees?.length ?? 0})`],
-                  ['enrolled', `Enrolled (${ledgerEnrolledCount})`],
-                  ['auto', `Auto ID (${ledgerAutoCount})`],
-                  ['on_duty', `🟢 On Duty (${ledgerData?.summary?.on_duty_count ?? 0})`],
-                  ['checked_out', `✓ Checked Out (${ledgerData?.summary?.checked_out_count ?? 0})`],
-                  ['absent', `⚪ Absent (${ledgerData?.summary?.absent_count ?? 0})`],
-                  ['early', `⚡ Early In (${ledgerData?.employees?.filter(e => e.is_early_checkin).length ?? 0})`],
-                  ['late_in', `⚠️ Late In (${ledgerData?.summary?.late_arrivals_count ?? ledgerData?.employees?.filter(e => e.is_late_arrival).length ?? 0})`],
-                  ['late_exit', `🌙 Late Night (${ledgerData?.employees?.filter(e => e.is_late_night_exit).length ?? 0})`]
+                  ['all', `All (${ledgerData?.counts?.all ?? ledgerData?.summary?.total_staff ?? ledgerData?.employees?.length ?? 0})`],
+                  ['enrolled', `Enrolled (${ledgerData?.counts?.enrolled ?? ledgerData?.summary?.total_enrolled ?? ledgerEnrolledCount})`],
+                  ['auto', `Auto ID (${ledgerData?.counts?.auto ?? ledgerAutoCount})`],
+                  ['on_duty', `🟢 On Duty (${ledgerData?.counts?.on_duty ?? ledgerData?.summary?.on_duty_count ?? 0})`],
+                  ['checked_out', `✓ Checked Out (${ledgerData?.counts?.checked_out ?? ledgerData?.summary?.checked_out_count ?? 0})`],
+                  ['absent', `⚪ Absent (${ledgerData?.counts?.absent ?? ledgerData?.summary?.absent_count ?? 0})`],
+                  ['early', `⚡ Early In (${ledgerData?.counts?.early ?? ledgerData?.summary?.early_checkin_count ?? 0})`],
+                  ['late_in', `⚠️ Late In (${ledgerData?.counts?.late_in ?? ledgerData?.summary?.late_arrivals_count ?? 0})`],
+                  ['late_exit', `🌙 Late Night (${ledgerData?.counts?.late_exit ?? ledgerData?.summary?.late_night_exit_count ?? 0})`]
                 ].map(([sid, slabel]) => (
                   <button
                     key={sid}
@@ -2737,7 +2895,8 @@ export default function EmployeeRegistry({
               <button
                 type="button"
                 onClick={() => {
-                  const onDuty = (ledgerData?.employees || []).filter(e => e.status === 'On Duty').map(e => e.employee_id);
+                  const onDutySrc = ledgerData?.on_duty_employees || ledgerData?.employees || [];
+                  const onDuty = onDutySrc.filter(e => e.status === 'On Duty').map(e => e.employee_id);
                   setBulkSelectedIds(new Set(onDuty));
                   setBulkDate(ledgerDate);
                   setBulkOpen(true);
@@ -2794,14 +2953,14 @@ export default function EmployeeRegistry({
                       />
                     </td>
                   </tr>
-                ) : filteredLedgerEmployees.length === 0 ? (
+                ) : pagedLedgerEmployees.length === 0 ? (
                   <tr>
                     <td colSpan="10" style={{ padding: '36px', textAlign: 'center', color: '#94a3b8' }}>
                       No staff attendance records found for {ledgerDate} matching current filters.
                     </td>
                   </tr>
                 ) : (
-                  filteredLedgerEmployees.map((emp, idx) => {
+                  pagedLedgerEmployees.map((emp, idx) => {
                     const prod = typeof emp.productivity_pct === 'number' ? emp.productivity_pct : 100.0;
                     const prodColor = prod >= 85 ? '#059669' : (prod >= 70 ? '#d97706' : '#dc2626');
                     const prodBg = prod >= 85 ? '#ecfdf5' : (prod >= 70 ? '#fffbeb' : '#fef2f2');
@@ -3249,6 +3408,7 @@ export default function EmployeeRegistry({
               subtext="Querying database records"
             />
           </div>
+          {renderPaginationFooter(ledgerPage, setLedgerPage, ledgerTotal, ledgerTotalPages, '#0f766e')}
         </div>
       )}
 
@@ -3574,7 +3734,7 @@ export default function EmployeeRegistry({
                         </td>
                       </tr>
                     ) : (
-                      filteredAbsent.map((v, idx) => {
+                      pagedAbsent.map((v, idx) => {
                         const thumb = v.crops?.[0] || v.photo_b64 || null;
                         const displayName = v.name || v.display_name || v.id;
                         const isEnrolled = Boolean(v.is_enrolled);
@@ -3801,6 +3961,7 @@ export default function EmployeeRegistry({
                   </tbody>
                 </table>
               </div>
+              {renderPaginationFooter(absentAwayPage, setAbsentAwayPage, filteredAbsent.length, absentAwayTotalPages, '#ea580c')}
             </div>
           )}
 
@@ -4134,7 +4295,7 @@ export default function EmployeeRegistry({
                         </td>
                       </tr>
                     ) : (
-                      filteredExtended.map((item, idx) => {
+                      pagedExtended.map((item, idx) => {
                         const matchedVis = visitors.find(v => v.id === item.employee_id);
                         const thumb = item.photo_b64 || matchedVis?.crops?.[0] || matchedVis?.photo_b64 || null;
                         const isAway = item.status === 'Currently Away';
@@ -4419,6 +4580,7 @@ export default function EmployeeRegistry({
                   message={`Loading absences & breaks...`}
                 />
               </div>
+              {renderPaginationFooter(extendedPage, setExtendedPage, filteredExtended.length, extendedTotalPages, '#b91c1c')}
             </div>
           )}
         </div>
@@ -4544,7 +4706,7 @@ export default function EmployeeRegistry({
                     </td>
                   </tr>
                 ) : (
-                  filteredWatchlist.map((w, idx) => {
+                  pagedWatchlist.map((w, idx) => {
                     const targetId = w.alias || w.id;
                     const displayName = w.name || targetId;
                     const thumb = (w.crops && w.crops[0]) || w.photo_b64 || null;
@@ -4763,6 +4925,7 @@ export default function EmployeeRegistry({
               </tbody>
             </table>
           </div>
+          {renderPaginationFooter(watchlistPage, setWatchlistPage, filteredWatchlist.length, watchlistTotalPages, '#be123c')}
         </div>
       )}
 
@@ -5160,7 +5323,7 @@ export default function EmployeeRegistry({
                     </td>
                   </tr>
                 ) : (
-                  filteredZoneIntrusions.map((z, idx) => {
+                  pagedZoneIntrusions.map((z, idx) => {
                     const isAlert = z.status === 'active';
                     return (
                       <tr
@@ -5383,6 +5546,7 @@ export default function EmployeeRegistry({
               subtext="Querying database"
             />
           </div>
+          {renderPaginationFooter(zonePage, setZonePage, filteredZoneIntrusions.length, zoneTotalPages, '#991b1b')}
         </div>
       )}
 
@@ -5929,7 +6093,7 @@ export default function EmployeeRegistry({
                     <button
                       type="button"
                       onClick={() => {
-                        const onDutyIds = (ledgerData?.employees || []).filter(e => e.status === 'On Duty').map(e => e.employee_id);
+                        const onDutyIds = (ledgerData?.on_duty_employees || ledgerData?.employees || []).filter(e => e.status === 'On Duty').map(e => e.employee_id);
                         setBulkSelectedIds(new Set(onDutyIds));
                       }}
                       style={{
@@ -5943,12 +6107,12 @@ export default function EmployeeRegistry({
                         cursor: 'pointer'
                       }}
                     >
-                      Select All On Duty ({ (ledgerData?.employees || []).filter(e => e.status === 'On Duty').length })
+                      Select All On Duty ({ (ledgerData?.on_duty_employees || (ledgerData?.employees || []).filter(e => e.status === 'On Duty')).length })
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        const allIds = (ledgerData?.employees || []).map(e => e.employee_id);
+                        const allIds = (ledgerData?.on_duty_employees || ledgerData?.employees || []).map(e => e.employee_id);
                         setBulkSelectedIds(new Set(allIds));
                       }}
                       style={{
@@ -5962,7 +6126,7 @@ export default function EmployeeRegistry({
                         cursor: 'pointer'
                       }}
                     >
-                      Select All ({ (ledgerData?.employees || []).length })
+                      Select Page/Active ({ (ledgerData?.on_duty_employees || ledgerData?.employees || []).length })
                     </button>
                     <button
                       type="button"
@@ -5990,7 +6154,7 @@ export default function EmployeeRegistry({
                   overflowY: 'auto',
                   backgroundColor: '#ffffff'
                 }}>
-                  {(!ledgerData?.employees || ledgerData.employees.length === 0) ? (
+                  {(!(ledgerData?.on_duty_employees?.length || ledgerData?.employees?.length)) ? (
                     <div style={{ padding: '24px', textAlign: 'center', color: '#94a3b8', fontSize: '13px' }}>
                       No staff members found for the selected date.
                     </div>
@@ -6007,7 +6171,7 @@ export default function EmployeeRegistry({
                         </tr>
                       </thead>
                       <tbody>
-                        {ledgerData.employees.map(emp => {
+                        {(ledgerData?.on_duty_employees?.length ? ledgerData.on_duty_employees : (ledgerData?.employees || [])).map(emp => {
                           const isSelected = bulkSelectedIds.has(emp.employee_id);
                           const isOnDuty = emp.status === 'On Duty';
                           return (
