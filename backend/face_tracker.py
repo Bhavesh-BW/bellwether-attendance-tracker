@@ -529,7 +529,9 @@ class CameraStreamPipeline:
         self.running = True
         self.generation = 0
         self.latest_frame = None
+        self.latest_annotated = None
         self.latest_jpeg = None
+        self._last_mjpeg_ts = 0.0
         self.sequence = 0
         self._frame_seq = 0
         self.fps = 0.0
@@ -974,17 +976,23 @@ class CameraStreamPipeline:
     def _process_single_frame(self, frame, is_rtsp, last_alert_time):
         # Fast unblocked path when camera signal is offline
         if not is_rtsp:
-            ok, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 68])
-            if ok:
-                with self.lock:
-                    self.latest_jpeg = jpeg.tobytes()
-                    self.sequence += 1
-                    pub_time = time.monotonic()
-                    if self.last_frame_ts:
-                        fps = 1.0 / max(pub_time - self.last_frame_ts, 0.001)
-                        self.fps = round(self.fps * 0.8 + fps * 0.2, 1)
-                    self.last_frame_ts = pub_time
-                    self.lock.notify_all()
+            now_pub = time.monotonic()
+            need_jpeg = (now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0
+            jpeg_bytes = None
+            if need_jpeg:
+                ok, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 68])
+                if ok:
+                    jpeg_bytes = jpeg.tobytes()
+            with self.lock:
+                self.latest_annotated = frame
+                if jpeg_bytes is not None:
+                    self.latest_jpeg = jpeg_bytes
+                self.sequence += 1
+                if self.last_frame_ts:
+                    fps = 1.0 / max(now_pub - self.last_frame_ts, 0.001)
+                    self.fps = round(self.fps * 0.8 + fps * 0.2, 1)
+                self.last_frame_ts = now_pub
+                self.lock.notify_all()
             return
 
         now = time.monotonic()
@@ -1921,20 +1929,29 @@ class CameraStreamPipeline:
         else:
             display_frame = annotated
 
-        # Publish AI-annotated frames directly to MediaMTX for 100% frame-locked WebRTC streaming
-        self._push_annotated_to_mediamtx(display_frame)
+        # HUD ON now uses synchronous frame-locked MJPEG (/api/stream/feed), so avoid
+        # running heavy H.264 ffmpeg encoders unless explicitly opted in.
+        if os.environ.get('ENABLE_MEDIAMTX_HUD_PUSH', '0') == '1':
+            self._push_annotated_to_mediamtx(display_frame)
 
-        ok, jpeg = cv2.imencode('.jpg', display_frame, [cv2.IMWRITE_JPEG_QUALITY, 62])
-        if ok:
-            with self.lock:
-                self.latest_jpeg = jpeg.tobytes()
-                self.sequence += 1
-                pub_time = time.monotonic()
-                if self.last_frame_ts:
-                    fps = 1.0 / max(pub_time - self.last_frame_ts, 0.001)
-                    self.fps = round(self.fps * 0.8 + fps * 0.2, 1)
-                self.last_frame_ts = pub_time
-                self.lock.notify_all()
+        now_pub = time.monotonic()
+        need_jpeg = (now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0
+        jpeg_bytes = None
+        if need_jpeg:
+            ok, jpeg = cv2.imencode('.jpg', display_frame, [cv2.IMWRITE_JPEG_QUALITY, 62])
+            if ok:
+                jpeg_bytes = jpeg.tobytes()
+
+        with self.lock:
+            self.latest_annotated = display_frame
+            if jpeg_bytes is not None:
+                self.latest_jpeg = jpeg_bytes
+            self.sequence += 1
+            if self.last_frame_ts:
+                fps = 1.0 / max(now_pub - self.last_frame_ts, 0.001)
+                self.fps = round(self.fps * 0.8 + fps * 0.2, 1)
+            self.last_frame_ts = now_pub
+            self.lock.notify_all()
 
     def _push_annotated_to_mediamtx(self, frame):
         """Pushes AI-annotated frame (with bboxes, tags, identity pills) directly to MediaMTX via RTSP."""
@@ -7432,7 +7449,16 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
                 c_copy['is_connected'] = pipe.is_rtsp_connected if pipe else False
                 c_copy['fps'] = pipe.fps if pipe else 0.0
                 c_copy['error_msg'] = pipe.error_msg if pipe else None
-                c_copy['webrtc_path'] = c['id']
+                rtsp_url = c.get('rtsp', '')
+                if '/live/' in rtsp_url:
+                    webrtc_path = 'live/' + rtsp_url.split('/live/')[1].split('?')[0].strip('/')
+                elif ':31554/' in rtsp_url:
+                    webrtc_path = rtsp_url.split(':31554/')[1].split('?')[0].strip('/')
+                elif ':8554/' in rtsp_url:
+                    webrtc_path = rtsp_url.split(':8554/')[1].split('?')[0].strip('/')
+                else:
+                    webrtc_path = c['id']
+                c_copy['webrtc_path'] = webrtc_path
                 c_copy['webrtc_hud_path'] = f"{c['id']}_hud"
                 c_copy['webrtc_port'] = 32089 if (os.name != 'nt' and os.path.exists('/etc/systemd')) else 8889
                 cams.append(c_copy)
@@ -7479,9 +7505,16 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             cam_id = params.get('camera', [tracker.active_camera])[0]
             pipe = tracker.get_pipeline(cam_id)
             frame_bytes = None
+            ann_frame = None
             if pipe:
                 with pipe.lock:
+                    pipe._last_mjpeg_ts = time.monotonic()
                     frame_bytes = pipe.latest_jpeg
+                    ann_frame = getattr(pipe, 'latest_annotated', None)
+            if not frame_bytes and ann_frame is not None:
+                ok, jpg = cv2.imencode('.jpg', ann_frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                if ok:
+                    frame_bytes = jpg.tobytes()
             if frame_bytes:
                 self.send_response(200)
                 self.send_header('Content-Type', 'image/jpeg')
@@ -7578,6 +7611,7 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             try:
                 while tracker.running and pipe.running:
                     with pipe.lock:
+                        pipe._last_mjpeg_ts = time.monotonic()
                         pipe.lock.wait_for(lambda: pipe.sequence != seq and pipe.latest_jpeg is not None, timeout=0.5)
                         if pipe.latest_jpeg is None or pipe.sequence == seq:
                             continue

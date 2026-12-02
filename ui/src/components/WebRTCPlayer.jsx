@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MediaMTXWebRTCReader } from '../utils/webrtcReader';
 
+/** Dual-mode player: synchronous MJPEG with bbox when HUD is ON; clean WebRTC when HUD is OFF. */
 export default function WebRTCPlayer({
   streamPath,
   cameraObj,
@@ -12,33 +13,59 @@ export default function WebRTCPlayer({
 }) {
   const videoRef = useRef(null);
   const readerRef = useRef(null);
-  const [status, setStatus] = useState('connecting'); // 'connecting' | 'playing' | 'error'
+  const [status, setStatus] = useState(hudEnabled ? 'playing' : 'connecting'); // 'connecting' | 'playing' | 'fallback' | 'error'
   const [errorMessage, setErrorMessage] = useState('');
 
-  useEffect(() => {
-    const rawPath = streamPath || cameraObj?.webrtc_path || cameraObj?.id;
-    if (!rawPath) return;
+  // Resolve base camera ID for backend MJPEG endpoint
+  const baseCamId = String(
+    cameraId ||
+    cameraObj?.id ||
+    (streamPath ? String(streamPath).replace(/^live\//, '').replace(/_hud$/, '') : '') ||
+    'staff'
+  ).replace(/^live\//, '').replace(/_hud$/, '');
 
-    // Annotated WebRTC: When hudEnabled is on, stream the 100% frame-locked AI HUD stream ({path}_hud).
-    // When hudEnabled is off, stream the clean raw camera feed ({path}).
-    const targetPath = hudEnabled ? `${rawPath}_hud` : rawPath;
+  useEffect(() => {
+    // When HUD is enabled, use synchronous frame-locked MJPEG directly from backend.
+    // Frame and bounding box are baked into the same JPEG buffer: 0ms drift / 100% synchronized.
+    if (hudEnabled) {
+      if (readerRef.current) {
+        try { readerRef.current.close(); } catch (_) {}
+        readerRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+      setStatus('playing');
+      setErrorMessage('');
+      return;
+    }
+
+    // When HUD is OFF, use ultra-low latency direct clean camera WebRTC from MediaMTX
+    const rawPath = streamPath || cameraObj?.webrtc_path || cameraObj?.id || baseCamId;
+    if (!rawPath) return;
 
     setStatus('connecting');
     setErrorMessage('');
 
     const host = window.location.hostname || 'localhost';
-    const targetPort = cameraObj?.webrtc_port || (window.location.port === '31030' || host === '124.123.89.162' ? 32089 : 8889);
-    const whepUrl = `http://${host}:${targetPort}/${targetPath}/whep`;
+    const isServer = ['31017', '31030', '31021'].includes(window.location.port) || host === '124.123.89.162';
+    const targetPort = cameraObj?.webrtc_port || (isServer ? 32089 : 8889);
+    const whepUrl = `http://${host}:${targetPort}/${rawPath}/whep`;
+
+    let active = true;
 
     try {
       readerRef.current = new MediaMTXWebRTCReader({
         url: whepUrl,
         onError: (err) => {
-          console.warn(`[WebRTC ${targetPath}] Error:`, err);
-          setStatus('error');
-          setErrorMessage(String(err || 'Stream disconnected'));
+          if (!active) return;
+          console.warn(`[WebRTC ${rawPath}] Error:`, err);
+          // If WebRTC fails, seamlessly fall back to backend MJPEG stream
+          setStatus('fallback');
+          setErrorMessage(String(err || 'WebRTC stream unavailable'));
         },
         onTrack: (evt) => {
+          if (!active) return;
           if (videoRef.current && evt.streams && evt.streams[0]) {
             videoRef.current.srcObject = evt.streams[0];
             setStatus('playing');
@@ -47,20 +74,23 @@ export default function WebRTCPlayer({
         }
       });
     } catch (e) {
-      console.error(`[WebRTC ${targetPath}] Initialization error:`, e);
-      setStatus('error');
+      if (!active) return;
+      console.error(`[WebRTC ${rawPath}] Init error:`, e);
+      setStatus('fallback');
       setErrorMessage(e.message);
     }
 
     return () => {
+      active = false;
       if (readerRef.current) {
-        try {
-          readerRef.current.close();
-        } catch (_) {}
+        try { readerRef.current.close(); } catch (_) {}
         readerRef.current = null;
       }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
     };
-  }, [streamPath, cameraObj?.id, cameraObj?.webrtc_path, hudEnabled]);
+  }, [streamPath, cameraObj?.id, cameraObj?.webrtc_path, baseCamId, hudEnabled]);
 
   return (
     <div
@@ -79,22 +109,65 @@ export default function WebRTCPlayer({
         ...style
       }}
     >
-      {/* 100% Hardware GPU Decoded Native WebRTC Video Element */}
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        onPlay={() => setStatus('playing')}
-        onLoadedMetadata={() => setStatus('playing')}
-        style={{
-          width: '100%',
-          height: '100%',
-          objectFit: 'contain',
-          display: status === 'playing' ? 'block' : 'none',
-          pointerEvents: 'none'
-        }}
-      />
+      {/* 1. HUD ON Mode: Synchronous Zero-Lag MJPEG Stream */}
+      {hudEnabled && (
+        <img
+          key={`hud-${baseCamId}`}
+          src={`/api/stream/feed?camera=${encodeURIComponent(baseCamId)}`}
+          alt={title || baseCamId}
+          onLoad={() => setStatus('playing')}
+          onError={() => {
+            setStatus('error');
+            setErrorMessage('Unable to connect to live AI HUD feed');
+          }}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            display: status === 'error' ? 'none' : 'block',
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+
+      {/* 2. HUD OFF Mode: Ultra-Low Latency Direct Clean WebRTC Feed */}
+      {!hudEnabled && (
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          onPlay={() => setStatus('playing')}
+          onLoadedMetadata={() => setStatus('playing')}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            display: status === 'playing' ? 'block' : 'none',
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+
+      {/* 3. Fallback MJPEG (if WebRTC is offline when HUD is OFF) */}
+      {!hudEnabled && status === 'fallback' && (
+        <img
+          key={`fallback-${baseCamId}`}
+          src={`/api/stream/feed?camera=${encodeURIComponent(baseCamId)}`}
+          alt={title || baseCamId}
+          onError={() => {
+            setStatus('error');
+            setErrorMessage('Camera feed offline');
+          }}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            display: 'block',
+            pointerEvents: 'none'
+          }}
+        />
+      )}
 
       {/* Connecting Spinner Indicator */}
       {status === 'connecting' && (
@@ -128,7 +201,7 @@ export default function WebRTCPlayer({
             }}
           />
           <span style={{ color: '#94a3b8', fontSize: '12px' }}>
-            {hudEnabled ? 'Connecting Frame-Locked AI WebRTC Stream...' : 'Connecting Ultra-Low Latency WebRTC...'}
+            {hudEnabled ? 'Connecting Zero-Lag AI HUD Stream...' : 'Connecting Ultra-Low Latency WebRTC...'}
           </span>
         </div>
       )}
