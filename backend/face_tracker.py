@@ -1187,22 +1187,7 @@ class CameraStreamPipeline:
                             WHERE visitor_id = ? AND camera_id = ? AND timestamp = ?
                         """, (now_iso, dwell, cur_vid, self.camera_id, session['start_iso']))
                 if (now_epoch - trk.get('last_crop_epoch', 0)) >= 20.0:
-                    is_sharp, quality_score = self.engine._is_sharp_face_crop(face_crop, face, det_score)
-                    if is_sharp and quality_score >= 32.0 and det_score >= 0.78:
-                        v_obj = self.engine.unique_cache_by_id.get(cur_vid)
-                        if v_obj is not None:
-                            crops = v_obj.get('crops', [])
-                            if not isinstance(crops, list):
-                                crops = [crops] if crops else []
-                            if len(crops) < 8:
-                                ok, buf = cv2.imencode('.jpg', face_crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
-                                if ok:
-                                    face_b64 = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode()}"
-                                    if face_b64 not in crops:
-                                        crops.append(face_b64)
-                                        v_obj['crops'] = crops[:8]
-                                        trk['last_crop_epoch'] = now_epoch
-                                        self.engine.async_db_execute('UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ?', (json.dumps(crops[:8]), now_iso, cur_vid))
+                    trk['last_crop_epoch'] = now_epoch
                 continue
 
             # Unmatched track: capture & rank best face+body snapshots across entire walk-in trajectory
@@ -2518,26 +2503,8 @@ class FaceTrackerEngine:
                     self.async_db_execute('UPDATE unique_visitors SET gender = ?, gender_locked = 1, last_seen = ? WHERE id = ?', (consensus_gender, now_iso, visitor_id))
             gender = matched_visitor.get('gender', 'male')
 
-        if not is_exit_camera and emb is not None and quality_score >= 32.0 and det_score >= 0.78:
-            crops = matched_visitor.get('crops', [])
-            if not isinstance(crops, list):
-                crops = [crops] if crops else []
-            vis_embs = [ve for ve in matched_visitor.get('embeddings', [matched_visitor.get('embedding')]) if ve is not None]
-            anchor_emb = vis_embs[0] if vis_embs else matched_visitor.get('embedding')
-            if anchor_emb is not None and cosine_sim(emb, anchor_emb) >= 0.65:
-                if (now_epoch - matched_visitor.get('last_crop_epoch', 0)) >= 20.0 and len(crops) < 8 and face_b64 and face_b64 not in crops:
-                    crops.append(face_b64)
-                    matched_visitor['crops'] = crops[:8]
-                    matched_visitor['last_crop_epoch'] = now_epoch
-                    if len(vis_embs) < 5:
-                        matched_visitor['embeddings'].append(emb)
-                        self.add_to_gallery(matched_visitor, emb)
-                    self.async_db_execute('UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ?', (json.dumps(crops[:8]), now_iso, visitor_id))
-
-        self._promote_to_daily_hot(
-            matched_visitor,
-            live_emb=(emb if (emb is not None and quality_score >= 32.0 and det_score >= 0.78) else None)
-        )
+        # Never append live CCTV crops/embeddings into existing uploaded profiles
+        self._promote_to_daily_hot(matched_visitor, live_emb=None)
 
         is_blacklisted = bool(matched_blacklist is not None or visitor_id in self.blacklisted_visitor_ids or matched_visitor.get('is_blacklisted'))
         threat_name = (matched_blacklist.get('name') if matched_blacklist else None) or matched_visitor.get('name') or visitor_id if is_blacklisted else None
