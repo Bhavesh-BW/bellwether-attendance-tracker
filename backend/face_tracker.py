@@ -547,7 +547,7 @@ class CameraStreamPipeline:
         self.hud_version = 0
 
         det_path = str(MODELS / 'face_detection_yunet_2023mar.onnx')
-        self.detector = cv2.FaceDetectorYN_create(det_path, '', (960, 540), 0.42, 0.3, 1000) if os.path.exists(det_path) else None
+        self.detector = cv2.FaceDetectorYN_create(det_path, '', (1280, 720), 0.42, 0.3, 1000) if os.path.exists(det_path) else None
 
         # Start capture and processing threads for this camera
         self.capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
@@ -783,6 +783,30 @@ class CameraStreamPipeline:
         cv2.putText(frame, "[STANDBY RELAY]", (1100, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (50, 160, 240), 2)
         return frame
 
+    def _probe_stream_size(self) -> tuple[int, int]:
+        """Probe native stream dimensions (capped at 1920x1080) so high-res feeds aren't crushed to 720p."""
+        ffprobe_bin = shutil.which('ffprobe') or (str(Path(FFMPEG_BIN).with_name('ffprobe.exe')) if FFMPEG_BIN and os.name == 'nt' else None)
+        if ffprobe_bin and os.path.exists(ffprobe_bin):
+            try:
+                res = subprocess.run(
+                    [
+                        ffprobe_bin, "-v", "error", "-rtsp_transport", "tcp",
+                        "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                        "-of", "csv=s=x:p=0", self.rtsp_url
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+                )
+                txt = res.stdout.decode('utf-8', 'ignore').strip().splitlines()
+                if txt and 'x' in txt[0]:
+                    sw, sh = [int(v) for v in txt[0].split('x')[:2]]
+                    if sw >= 1600 and sh >= 900:
+                        return (1920, 1080)
+                    if sw > 0 and sh > 0:
+                        return (1280, 720)
+            except Exception:
+                pass
+        return (1280, 720)
+
     def _capture_loop(self):
         t0 = time.time()
         is_rtsp = str(self.rtsp_url).lower().startswith(('rtsp://', 'rtsps://'))
@@ -792,6 +816,7 @@ class CameraStreamPipeline:
 
             # High-Speed Native FFmpeg Frame Grabber for RTSP Streams
             if is_rtsp and FFMPEG_BIN:
+                cap_w, cap_h = self._probe_stream_size()
                 use_cuda = FFMPEG_CUDA_HWACCEL
                 for attempt in range(2):
                     cmd = [FFMPEG_BIN]
@@ -802,14 +827,14 @@ class CameraStreamPipeline:
                         "-timeout", "8000000",
                         "-fflags", "nobuffer+discardcorrupt",
                         "-flags", "low_delay",
-                        "-analyzeduration", "500000",
-                        "-probesize", "500000",
+                        "-analyzeduration", "1500000",
+                        "-probesize", "1500000",
                         "-reorder_queue_size", "1024",
                         "-max_delay", "500000",
                         "-i", self.rtsp_url,
                         "-f", "rawvideo",
                         "-pix_fmt", "bgr24",
-                        "-s", "1280x720",
+                        "-s", f"{cap_w}x{cap_h}",
                         "-r", "25",
                         "-an", "-sn",
                         "pipe:1"
@@ -821,10 +846,10 @@ class CameraStreamPipeline:
                             cmd,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL,
-                            bufsize=1280 * 720 * 3 * 2
+                            bufsize=cap_w * cap_h * 3 * 2
                         )
                         self.proc = proc
-                        frame_bytes = 1280 * 720 * 3
+                        frame_bytes = cap_w * cap_h * 3
 
                         while self.running and self.generation == gen:
                             if proc.poll() is not None:
@@ -851,7 +876,7 @@ class CameraStreamPipeline:
                                 break
 
                             got_any_frame = True
-                            frame = np.frombuffer(b''.join(chunks), dtype=np.uint8).reshape((720, 1280, 3))
+                            frame = np.frombuffer(b''.join(chunks), dtype=np.uint8).reshape((cap_h, cap_w, 3))
                             with self.lock:
                                 self.is_rtsp_connected = True
                                 self.error_msg = None
@@ -1036,23 +1061,25 @@ class CameraStreamPipeline:
             return get_face_b64, get_photo_b64
 
         # Pass 1: Fast CPU pre-filters + spatial track continuity; queue candidates needing ONNX inference
+        H_f, W_f = frame.shape[:2]
+        res_scale = max(1.0, H_f / 720.0)
         pending_candidates = []
         for face in faces:
             x, y, w, h = [int(v) for v in face[:4]]
             det_score = float(face[-1])
             min_det = 0.42 if is_exit_camera else 0.44
-            # Reject tiny doorway silhouettes while retaining clear mid-range corridor faces (22x26+)
-            min_w = 22
-            min_h = 26
+            # Scale min face dimensions proportionally so 1080p/720p feeds preserve ~30x36 (1080p) / 20x24 (720p) corridor faces
+            min_w = int(round(20 * res_scale))
+            min_h = int(round(24 * res_scale))
             if det_score < min_det or w < min_w or h < min_h:
                 continue
 
-            # False Positive Filter 1: Exit camera sitting guard lap/knees/hands exclusion
-            if is_exit_camera and x > 1200 and y > 650:
+            # False Positive Filter 1: Exit camera sitting guard lap/knees/hands exclusion (resolution-scaled)
+            if is_exit_camera and x > int(W_f * 0.9375) and y > int(H_f * 0.9028):
                 continue
 
-            # False Positive Filter 1B: Ground / Floor tiles exclusion (rejects floor tiles, carpets, shoe false faces)
-            if y > 615 or (y + h) > 705:
+            # False Positive Filter 1B: Ground / Floor tiles exclusion (resolution-scaled)
+            if y > int(H_f * 0.854) or (y + h) > int(H_f * 0.979):
                 continue
 
             # False Positive Filter 2: Anatomical 5-point landmark geometry (rejects hands, cuffs, buttons, clothing folds)
@@ -1067,7 +1094,6 @@ class CameraStreamPipeline:
             cy = y + h / 2.0
 
             # Crop face thumbnail (tight facial crop for biometrics & gallery filmstrip)
-            H_f, W_f = frame.shape[:2]
             y1 = max(0, y)
             y2 = min(H_f, y + h)
             x1 = max(0, x)
@@ -1097,7 +1123,7 @@ class CameraStreamPipeline:
                     best_track_id = tid
 
             if best_track_id is None:
-                min_dist = 50.0  # Spatial proximity for walking continuity
+                min_dist = 50.0 * res_scale  # Spatial proximity for walking continuity
                 for tid, trk in self.active_tracks.items():
                     if tid in matched_track_ids:
                         continue
@@ -1220,7 +1246,7 @@ class CameraStreamPipeline:
                     if (now_epoch - trk.get('last_seen_epoch', 0)) <= 1.5:
                         tcx = trk['bbox'][0] + trk['bbox'][2] / 2.0
                         tcy = trk['bbox'][1] + trk['bbox'][3] / 2.0
-                        if math.hypot(cx - tcx, cy - tcy) < 60.0:
+                        if math.hypot(cx - tcx, cy - tcy) < (60.0 * res_scale):
                             tid_vis = trk.get('visitor_id')
                             if tid_vis and tid_vis in self.engine.unique_cache_by_id:
                                 trk_vis = self.engine.unique_cache_by_id[tid_vis]
@@ -1321,7 +1347,7 @@ class CameraStreamPipeline:
             if matched_visitor is None and not is_exit_camera:
                 # 1. Spatial-temporal corridor gate: if a profile was enrolled nearby in last 6s on this camera, it is the SAME walking person!
                 for prev_ep, prev_vid, prev_emb, prev_cam, prev_x, prev_y in getattr(self.engine, 'recent_auto_enrolled_locs', []):
-                    if prev_cam == self.camera_id and (now_epoch - prev_ep) <= 6.0 and math.hypot(cx - prev_x, cy - prev_y) < 100.0:
+                    if prev_cam == self.camera_id and (now_epoch - prev_ep) <= 6.0 and math.hypot(cx - prev_x, cy - prev_y) < (100.0 * res_scale):
                         if prev_vid in self.engine.unique_cache_by_id:
                             cand_vis = self.engine.unique_cache_by_id[prev_vid]
                             if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
@@ -2066,7 +2092,7 @@ class FaceTrackerEngine:
         arcface_path = str(MODELS / 'w600k_mbf.onnx')
         gender_path = str(MODELS / 'genderage.onnx')
 
-        self.detector = cv2.FaceDetectorYN_create(det_path, '', (960, 540), 0.42, 0.3, 1000)
+        self.detector = cv2.FaceDetectorYN_create(det_path, '', (1280, 720), 0.42, 0.3, 1000)
         self.recognizer = cv2.FaceRecognizerSF_create(rec_path, '')
         
         self.arcface_sess = None
@@ -2342,7 +2368,8 @@ class FaceTrackerEngine:
 
     def _detect_faces(self, frame: np.ndarray, detector=None):
         h, w = frame.shape[:2]
-        target_w, target_h = 960, 540
+        # Use 1280x720 detection grid on 1080p+ frames so corridor faces keep sharp landmarks; 960x540 on 720p frames
+        target_w, target_h = (1280, 720) if w >= 1600 else (960, 540)
         small = cv2.resize(frame, (target_w, target_h))
 
         det = detector or self.detector
@@ -2471,8 +2498,8 @@ class FaceTrackerEngine:
             return False, 0.0
 
         x, y, w, h = [int(v) for v in face_coords[:4]]
-        # Minimum resolution: 22x26 to preserve mid-range corridor faces while keeping strict landmark geometry
-        if w < 22 or h < 26:
+        # Minimum resolution: 20x24 base pixel size to support mid-range corridor faces cleanly
+        if w < 20 or h < 24:
             return False, 0.0
 
         aspect = float(w) / max(float(h), 1.0)
@@ -2558,8 +2585,10 @@ class FaceTrackerEngine:
                 inner_gray = gray
 
             inner_lap = float(cv2.Laplacian(inner_gray, cv2.CV_64F).var())
-            # Sharpness threshold: must have clear facial details (eyes, nose, mouth)
-            if inner_lap < 12.0:
+            # Close-up H.264/H.265 faces (55px+ wide) have smoother skin textures than tiny sharpened thumbnails
+            is_large_confident = (w >= 55 and det_score >= 0.70)
+            min_lap = 5.5 if is_large_confident else 12.0
+            if inner_lap < min_lap:
                 return False, 0.0
 
             # Eye region texture check: upper half must contain eye/eyebrow gradients (not bare skin arm/neck)
@@ -2567,7 +2596,8 @@ class FaceTrackerEngine:
                 upper_eye_region = inner_gray[:int(inner_gray.shape[0] * 0.50), :]
                 if upper_eye_region.size > 0:
                     eye_lap = float(cv2.Laplacian(upper_eye_region, cv2.CV_64F).var())
-                    if eye_lap < 10.0:
+                    min_eye_lap = 5.0 if is_large_confident else 10.0
+                    if eye_lap < min_eye_lap:
                         # Flat bare skin / arm / neck devoid of facial eye details
                         return False, 0.0
 
