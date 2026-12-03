@@ -448,6 +448,28 @@ def init_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_alerts_status ON security_alerts (status)")
 
     cur.execute('''
+        CREATE TABLE IF NOT EXISTS unmatched_captures (
+            id TEXT PRIMARY KEY,
+            camera_id TEXT,
+            camera_name TEXT,
+            camera_role TEXT,
+            org_id TEXT,
+            timestamp TEXT,
+            face_b64 TEXT,
+            photo_b64 TEXT,
+            det_score REAL,
+            quality_score REAL,
+            best_sim REAL DEFAULT 0.0,
+            nearest_visitor_id TEXT,
+            nearest_visitor_name TEXT,
+            gender TEXT,
+            age INTEGER,
+            status TEXT DEFAULT 'pending'
+        )
+    ''')
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_uc_org_ts ON unmatched_captures (org_id, timestamp DESC)")
+
+    cur.execute('''
         CREATE TABLE IF NOT EXISTS system_settings (
             key TEXT PRIMARY KEY,
             value TEXT
@@ -1035,84 +1057,43 @@ class CameraStreamPipeline:
         is_exit_camera = (getattr(self, 'role', None) == 'exit') if getattr(self, 'role', None) else ('exit' in self.camera_id.lower() or 'exit' in self.name.lower())
         cam_org = self.get_org_id()
 
-        def _make_lazy_encoders(f_crop, b_crop):
-            _cached_face = [None]
-            _cached_photo = [None]
-
-            def get_face_b64():
-                if _cached_face[0] is None:
-                    if f_crop is not None and f_crop.size > 0:
-                        ok, buf = cv2.imencode('.jpg', f_crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
-                        if ok:
-                            _cached_face[0] = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode()}"
-                    if not _cached_face[0]:
-                        _cached_face[0] = ""
-                return _cached_face[0]
-
-            def get_photo_b64():
-                if _cached_photo[0] is None:
-                    if b_crop is not None and b_crop.size > 0:
-                        ok, buf = cv2.imencode('.jpg', b_crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                        if ok:
-                            _cached_photo[0] = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode()}"
-                    if not _cached_photo[0]:
-                        _cached_photo[0] = get_face_b64()
-                return _cached_photo[0]
-
-            return get_face_b64, get_photo_b64
-
-        # Pass 1: Fast CPU pre-filters + spatial track continuity; queue candidates needing ONNX inference
+        # Stage 1: Fast Zero-Drop Face Capture & Track Continuity (No ONNX recognition in camera loop)
         H_f, W_f = frame.shape[:2]
         res_scale = max(1.0, H_f / 720.0)
-        pending_candidates = []
+        cam_role_val = getattr(self, 'role', 'entry')
         for face in faces:
             x, y, w, h = [int(v) for v in face[:4]]
             det_score = float(face[-1])
-            min_det = 0.42 if is_exit_camera else 0.44
-            # Scale min face dimensions proportionally so 1080p/720p feeds preserve ~30x36 (1080p) / 20x24 (720p) corridor faces
+            min_det = 0.40 if is_exit_camera else 0.42
             min_w = int(round(20 * res_scale))
             min_h = int(round(24 * res_scale))
             if det_score < min_det or w < min_w or h < min_h:
                 continue
 
-            # False Positive Filter 1: Exit camera sitting guard lap/knees/hands exclusion (resolution-scaled)
             if is_exit_camera and x > int(W_f * 0.9375) and y > int(H_f * 0.9028):
                 continue
-
-            # False Positive Filter 1B: Ground / Floor tiles exclusion (resolution-scaled)
             if y > int(H_f * 0.854) or (y + h) > int(H_f * 0.979):
                 continue
 
-            # False Positive Filter 2: Anatomical 5-point landmark geometry (rejects hands, cuffs, buttons, clothing folds)
             if len(face) >= 8 and face[4] > 0 and face[6] > 0:
                 re_x, re_y = face[4], face[5]
                 le_x, le_y = face[6], face[7]
-                eye_dist = math.hypot(le_x - re_x, le_y - re_y)
-                if (eye_dist / max(w, 1)) < 0.16:
+                if (math.hypot(le_x - re_x, le_y - re_y) / max(w, 1)) < 0.14:
                     continue
 
             cx = x + w / 2.0
             cy = y + h / 2.0
-
-            # Crop face thumbnail (tight facial crop for biometrics & gallery filmstrip)
-            y1 = max(0, y)
-            y2 = min(H_f, y + h)
-            x1 = max(0, x)
-            x2 = min(W_f, x + w)
+            y1, y2 = max(0, y), min(H_f, y + h)
+            x1, x2 = max(0, x), min(W_f, x + w)
             face_crop = frame[y1:y2, x1:x2] if y2 > y1 and x2 > x1 else None
+            if face_crop is None or face_crop.size == 0:
+                continue
 
-            # False Positive Filter 3: Dark clothing / trousers contrast check
-            # Hands resting on black trousers have >42% pitch-black pixels. Real faces have <5%.
-            if face_crop is not None and face_crop.size > 0:
-                hsv_v = cv2.cvtColor(face_crop, cv2.COLOR_BGR2HSV)[:, :, 2]
-                if np.mean(hsv_v < 40) > 0.42:
-                    continue
-                # Backlight / Doorway Silhouette rejection:
-                # Reject near-black silhouettes (< 28) while allowing dimmer indoor corridors (30-47).
-                if np.mean(hsv_v) < 28.0:
-                    continue
+            hsv_v = cv2.cvtColor(face_crop, cv2.COLOR_BGR2HSV)[:, :, 2]
+            if np.mean(hsv_v < 40) > 0.44 or np.mean(hsv_v) < 24.0:
+                continue
 
-            # ── 1. FAST SPATIAL TRACK MATCHING (O(1), <0.01 ms) ──
+            # Spatial track association
             best_track_id = None
             best_iou = 0.0
             for tid, trk in self.active_tracks.items():
@@ -1124,7 +1105,7 @@ class CameraStreamPipeline:
                     best_track_id = tid
 
             if best_track_id is None:
-                min_dist = 50.0 * res_scale  # Spatial proximity for walking continuity
+                min_dist = 55.0 * res_scale
                 for tid, trk in self.active_tracks.items():
                     if tid in matched_track_ids:
                         continue
@@ -1135,12 +1116,10 @@ class CameraStreamPipeline:
                         min_dist = dist
                         best_track_id = tid
 
-            # ── FAST PATH: ACTIVE CONTINUOUS TRACK (Takes 0.005 ms) ──
             if best_track_id is not None:
                 track_id = best_track_id
                 trk = self.active_tracks[track_id]
                 px, py, pw, ph = trk['bbox']
-                # Smooth exponential follow-up (0.90 current + 0.10 previous) for smooth bboxes
                 sx = int(0.90 * x + 0.10 * px)
                 sy = int(0.90 * y + 0.10 * py)
                 sw = int(0.90 * w + 0.10 * pw)
@@ -1148,729 +1127,167 @@ class CameraStreamPipeline:
                 trk['bbox'] = (sx, sy, sw, sh)
                 trk['last_seen'] = now
                 trk['missed'] = 0
-                if 'history' not in trk:
-                    trk['history'] = collections.deque(maxlen=45)
-                trk['history'].append((now_epoch, sx + sw / 2.0, sy + sh / 2.0, sw, sh, (sx, sy, sw, sh)))
-                matched_track_ids.add(track_id)
-
-                cur_vid = trk.get('visitor_id')
-                is_unresolved = not cur_vid or cur_vid in ('UNREGISTERED', 'UNTRACKED_EXIT')
-
-                if not is_unresolved:
-                    # Periodic Keyframe Crop Update (Only once every 20 seconds, zero cost on regular frames)
-                    if (now_epoch - trk.get('last_crop_epoch', 0)) >= 20.0 and face_crop is not None and face_crop.size > 0:
-                        is_sharp, quality_score = self.engine._is_sharp_face_crop(face_crop, face, det_score)
-                        if is_sharp and quality_score >= 32.0 and det_score >= 0.78:
-                            vis_id = trk.get('visitor_id')
-                            if vis_id and vis_id in self.engine.unique_cache_by_id:
-                                v_obj = self.engine.unique_cache_by_id[vis_id]
-                                crops = v_obj.get('crops', [])
-                                if not isinstance(crops, list):
-                                    crops = [crops] if crops else []
-                                if len(crops) < 8:
-                                    ok, buf = cv2.imencode('.jpg', face_crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
-                                    if ok:
-                                        face_b64 = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode()}"
-                                        if face_b64 not in crops:
-                                            crops.append(face_b64)
-                                            v_obj['crops'] = crops[:8]
-                                            trk['last_crop_epoch'] = now_epoch
-                                            self.engine.async_db_execute('UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ?', (json.dumps(crops[:8]), now_iso, vis_id))
-                    continue
-                if is_unresolved:
-                    # Throttle re-identification for unregistered / unresolved tracks to once every 1.5 seconds!
-                    # Prevents running 25 heavy neural network inferences per second per face when multiple non-staff or visitors walk by.
-                    if (now_epoch - trk.get('last_attempt_epoch', 0)) < 1.5:
-                        continue
-                    trk['last_attempt_epoch'] = now_epoch
-
-            # ── CANDIDATE PATH: NEW UNASSIGNED FACE ENTERING SCENE ──
-            is_sharp, quality_score = self.engine._is_sharp_face_crop(face_crop, face, det_score)
-            if not is_sharp:
-                continue
-
-            pad_x = int(w * 0.90)
-            pad_top = int(h * 0.30)
-            pad_bot = int(h * 2.80)
-            bx1 = max(0, x - pad_x)
-            bx2 = min(W_f, x + w + pad_x)
-            by1 = max(0, y - pad_top)
-            by2 = min(H_f, y + h + pad_bot)
-            body_crop = frame[by1:by2, bx1:bx2] if by2 > by1 and bx2 > bx1 else face_crop
-            get_face_b64, get_photo_b64 = _make_lazy_encoders(face_crop, body_crop)
-            pending_candidates.append({
-                'face': face,
-                'x': x, 'y': y, 'w': w, 'h': h,
-                'cx': cx, 'cy': cy,
-                'det_score': det_score,
-                'is_sharp': is_sharp,
-                'quality_score': quality_score,
-                'face_crop': face_crop,
-                'body_crop': body_crop,
-                'best_track_id': best_track_id,
-                'get_face_b64': get_face_b64,
-                'get_photo_b64': get_photo_b64,
-            })
-
-        # Pass 2: Batched ArcFace + Gender/Age ONNX + Two-Tier Hot->Full Gallery Search
-        batch_embs = self.engine._extract_embeddings_batch(frame, [c['face'] for c in pending_candidates]) if pending_candidates else []
-        batch_genders = self.engine._estimate_gender_and_age_batch(frame, pending_candidates, self.camera_id) if pending_candidates else []
-        is_exit_camera = (getattr(self, 'role', None) == 'exit') if getattr(self, 'role', None) else ('exit' in self.camera_id.lower() or 'exit' in self.name.lower())
-
-        # Pre-resolve Priority A/B & watchlist, then check 1-day hot matrix before falling back to full 16k gallery
-        pre_resolved = []
-        unresolved_indices = []
-        for idx_c, cand in enumerate(pending_candidates):
-            emb = batch_embs[idx_c]
-            cx, cy = cand['cx'], cand['cy']
-            best_track_id = cand['best_track_id']
-            mv = None
-
-            if best_track_id is None and getattr(self, 'recently_closed_tracks', None):
-                for trk in self.recently_closed_tracks:
-                    if (now_epoch - trk.get('last_seen_epoch', 0)) <= 1.5:
-                        tcx = trk['bbox'][0] + trk['bbox'][2] / 2.0
-                        tcy = trk['bbox'][1] + trk['bbox'][3] / 2.0
-                        if math.hypot(cx - tcx, cy - tcy) < (60.0 * res_scale):
-                            tid_vis = trk.get('visitor_id')
-                            if tid_vis and tid_vis in self.engine.unique_cache_by_id:
-                                trk_vis = self.engine.unique_cache_by_id[tid_vis]
-                                if self.engine.is_org_match(cam_org, trk_vis.get('org_id')):
-                                    vis_embs = [ve for ve in trk_vis.get('embeddings', [trk_vis.get('embedding')]) if ve is not None]
-                                    if vis_embs and max(cosine_sim(emb, ve) for ve in vis_embs) >= 0.45:
-                                        mv = trk_vis
-                                        break
-
-            m_bl, m_bl_sim = self.engine.search_watchlist(emb, threshold=0.50)
-
-            if mv is None and best_track_id is not None:
-                tid_vis_id = self.active_tracks[best_track_id].get('visitor_id')
-                if tid_vis_id and tid_vis_id in self.engine.unique_cache_by_id:
-                    cand_vis = self.engine.unique_cache_by_id[tid_vis_id]
-                    if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
-                        mv = cand_vis
-
-            bl_confirmed = False
-            if m_bl is not None:
-                if mv is not None and not mv.get('is_blacklisted'):
-                    bl_confirmed = (m_bl_sim >= 0.62)
-                elif m_bl_sim >= 0.58:
-                    bl_confirmed = True
-                elif m_bl_sim >= 0.50 and best_track_id is not None:
-                    if (self.active_tracks[best_track_id].get('bl_consecutive_hits', 0) + 1) >= 3:
-                        bl_confirmed = True
-            if not bl_confirmed:
-                m_bl = None
-
-            if mv is None and m_bl is not None:
-                alias = m_bl.get('alias')
-                if alias and alias in self.engine.unique_cache_by_id:
-                    cand_vis = self.engine.unique_cache_by_id[alias]
-                    if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
-                        mv = cand_vis
-
-            pre_resolved.append((mv, m_bl, m_bl_sim))
-            if mv is None:
-                unresolved_indices.append(idx_c)
-
-        hot_hits = {}
-        miss_indices = []
-        if unresolved_indices:
-            hot_sims_list, hot_idx = self.engine.compute_hot_sims_batch([batch_embs[i] for i in unresolved_indices], org_id=cam_org)
-            for j_hot, orig_i in enumerate(unresolved_indices):
-                hs_vec = hot_sims_list[j_hot] if j_hot < len(hot_sims_list) else None
-                ig, gc, _ = batch_genders[orig_i]
-                hv, hsim = self.engine._match_from_sims(
-                    hs_vec, hot_idx,
-                    threshold=0.55, recent_threshold=0.50,
-                    query_gender=ig, gender_conf=gc,
-                    is_exit=is_exit_camera, org_id=cam_org
-                ) if hs_vec is not None else (None, 0.0)
-                if self.engine._is_hot_confident_match(hv, hsim, threshold=0.55):
-                    hot_hits[orig_i] = (hv, hsim)
-                else:
-                    miss_indices.append(orig_i)
-
-        full_sims_map = {}
-        if miss_indices:
-            miss_sims = self.engine.compute_gallery_sims_batch([batch_embs[i] for i in miss_indices], org_id=cam_org)
-            full_sims_map = {orig_i: miss_sims[j_m] for j_m, orig_i in enumerate(miss_indices)}
-
-        for idx_c, cand in enumerate(pending_candidates):
-            face = cand['face']
-            x, y, w, h = cand['x'], cand['y'], cand['w'], cand['h']
-            cx, cy = cand['cx'], cand['cy']
-            det_score = cand['det_score']
-            is_sharp = cand['is_sharp']
-            quality_score = cand['quality_score']
-            face_crop = cand['face_crop']
-            best_track_id = cand['best_track_id']
-            get_face_b64 = cand['get_face_b64']
-            get_photo_b64 = cand['get_photo_b64']
-
-            emb = batch_embs[idx_c]
-            instant_gender, gender_conf, age = batch_genders[idx_c]
-
-            face_b64 = ""
-            body_b64 = ""
-            photo_b64 = ""
-
-            matched_visitor, matched_blacklist, max_bl_sim = pre_resolved[idx_c]
-            max_vis_sim = 0.0
-            is_transit = False
-            prev_cam_name = None
-
-            # Priority C: Two-Tier Gallery Search (Hot 1-Day Cache -> Full Org Gallery Fallback)
-            if matched_visitor is None:
-                if idx_c in hot_hits:
-                    matched_visitor, max_vis_sim = hot_hits[idx_c]
-                else:
-                    matched_visitor, max_vis_sim = self.engine.search_gallery(
-                        emb,
-                        threshold=0.55,
-                        recent_threshold=0.50,
-                        query_gender=instant_gender,
-                        gender_conf=gender_conf,
-                        is_exit=is_exit_camera,
-                        org_id=cam_org,
-                        precomputed_sims=full_sims_map.get(idx_c),
-                        use_hot_cache=False
-                    )
-                # Secondary verification: confirm match against stored embeddings of this visitor
-                if matched_visitor is not None:
-                    vis_embs = matched_visitor.get('embeddings', [matched_visitor.get('embedding')])
-                    vis_embs = [ve for ve in vis_embs if ve is not None]
-                    if vis_embs:
-                        all_sims = [cosine_sim(emb, ve) for ve in vis_embs]
-                        max_indiv_sim = max(all_sims)
-                        min_crop_sim = 0.42 if matched_visitor.get('is_enrolled') else (0.52 if is_exit_camera else 0.50)
-                        if max_indiv_sim < min_crop_sim:
-                            matched_visitor = None
-                            max_vis_sim = 0.0
-                        elif matched_visitor.get('is_enrolled') and max_indiv_sim < 0.45:
-                            # Extra clarity guard for borderline 0.42-0.449 enrolled matches
-                            if det_score < 0.60 or quality_score < 22.0:
-                                matched_visitor = None
-                                max_vis_sim = 0.0
-
-            # Multi-frame concordance check on exit camera for auto-enrolled profiles
-            if is_exit_camera and matched_visitor is not None:
-                if not matched_visitor.get('is_enrolled'):
-                    is_active_today = (
-                        str(matched_visitor.get('today_status', '')).lower() in ('in_hospital', 'in hospital') or
-                        bool(matched_visitor.get('today_check_in'))
-                    )
-                    if not is_active_today:
-                        matched_visitor = None
-                if matched_visitor is not None and best_track_id is not None:
-                    trk = self.active_tracks[best_track_id]
-                    hits = trk.get('exit_concordant_hits', 0) + 1
-                    trk['exit_concordant_hits'] = hits
-                    if hits < 2:
-                        continue
-
-            # Priority D: Auto-Enrollment Deduplication Buffer (prevents duplicate EMP IDs within 60s)
-            if matched_visitor is None and not is_exit_camera:
-                # 1. Spatial-temporal corridor gate: if a profile was enrolled nearby in last 6s on this camera, it is the SAME walking person!
-                for prev_ep, prev_vid, prev_emb, prev_cam, prev_x, prev_y in getattr(self.engine, 'recent_auto_enrolled_locs', []):
-                    if prev_cam == self.camera_id and (now_epoch - prev_ep) <= 6.0 and math.hypot(cx - prev_x, cy - prev_y) < (100.0 * res_scale):
-                        if prev_vid in self.engine.unique_cache_by_id:
-                            cand_vis = self.engine.unique_cache_by_id[prev_vid]
-                            if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
-                                matched_visitor = cand_vis
-                                break
-                # 2. Biometric deduplication within 60s
-                if matched_visitor is None:
-                    for prev_ep, prev_vid, prev_emb in self.engine.recent_auto_enrolled:
-                        if (now_epoch - prev_ep) <= 60.0:
-                            if cosine_sim(emb, prev_emb) >= 0.40:
-                                if prev_vid in self.engine.unique_cache_by_id:
-                                    cand_vis = self.engine.unique_cache_by_id[prev_vid]
-                                    if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
-                                        matched_visitor = cand_vis
-                                        break
-
-            # Registration or Update
-            if matched_visitor is None:
-                is_auto_enroll_on = self.engine.is_auto_enroll_enabled(cam_org)
-
-                if is_exit_camera:
-                    # EXIT CAMERA: Do NOT register new visitor profile or save embeddings!
-                    # Treat as anonymous / untracked departure to keep database and counts clean.
-                    visitor_id = "UNTRACKED_EXIT"
-                    gender = instant_gender or 'male'
-                    age = age or 28
-                elif not is_auto_enroll_on:
-                    # AUTO-ENROLLMENT PAUSED/STOPPED FOR THIS ORGANIZATION:
-                    # Do NOT create new employee profile or add to gallery/database!
-                    # We only match & track existing enrolled/auto-enrolled profiles.
-                    visitor_id = "UNREGISTERED"
-                    gender = instant_gender or 'male'
-                    age = age or 28
-                else:
-                    # ENTRY / CHECKPOINT CAMERA: Normal New Visitor / Staff Auto-Enrollment
-                    # High-confidence gate for creating a BRAND NEW employee profile
-                    # Rejects low-confidence noise & floor textures (det_score 0.51)
-                    if det_score < 0.65 or w < 32 or h < 38 or not self.engine.is_valid_face_crop(face_crop):
-                        continue
-
-                    if matched_blacklist is not None and matched_blacklist.get('alias'):
-                        visitor_id = matched_blacklist['alias']
-                    elif matched_blacklist is not None and matched_blacklist.get('id'):
-                        visitor_id = matched_blacklist['id']
-                    else:
-                        visitor_id = self.engine.get_next_employee_id()
-                    self.engine.recent_auto_enrolled.append((now_epoch, visitor_id, emb))
-                    if not hasattr(self.engine, 'recent_auto_enrolled_locs'):
-                        self.engine.recent_auto_enrolled_locs = collections.deque(maxlen=40)
-                    self.engine.recent_auto_enrolled_locs.append((now_epoch, visitor_id, emb, self.camera_id, cx, cy))
-
-                    init_gender = instant_gender or 'male'
-                    init_conf = gender_conf if instant_gender else 0.70
-                    self.engine.gender_votes[visitor_id] = collections.deque([(init_gender, init_conf)], maxlen=30)
-                    gender = init_gender
-                    gender_locked_flag = False
-
-                    reg_face_b64 = get_face_b64()
-                    reg_photo_b64 = get_photo_b64()
-                    crops_list = [reg_face_b64] if reg_face_b64 else ([reg_photo_b64] if reg_photo_b64 else [])
-
-                    matched_name = matched_blacklist.get('name') if (matched_blacklist and matched_blacklist.get('name') and not matched_blacklist.get('name').startswith('Target')) else None
-                    is_enr = 1 if matched_name else 0
-                    emp_name = matched_name if is_enr else visitor_id
-                    emp_dept = matched_blacklist.get('category') if (matched_blacklist and matched_blacklist.get('category')) else 'General Staff'
-                    active_org = cam_org or self.engine.get_active_org()
-
-                    reg_avatar = reg_face_b64 if reg_face_b64 else reg_photo_b64
-                    matched_visitor = {
-                        'id': visitor_id,
-                        'emp_code': visitor_id,
-                        'name': emp_name,
-                        'is_enrolled': is_enr,
-                        'department': emp_dept,
-                        'designation': 'Staff Member' if not is_enr else 'Registered Staff',
-                        'gender': gender,
-                        'gender_locked': False,
-                        'age': age or 28,
-                        'embedding': emb,
-                        'embeddings': [emb],
-                        'last_seen': now_iso,
-                        'last_seen_epoch': now_epoch,
-                        'photo_b64': reg_avatar,
-                        'crops': crops_list,
-                        'best_quality': quality_score,
-                        'last_camera': self.camera_id,
-                        'is_blacklisted': False,
-                        'blacklist_reason': None,
-                        'org_id': active_org
-                    }
-                    self.engine._append_daily_sighting_cache(visitor_id, self.camera_id, now_iso)
-                    self.engine.record_attendance_event(visitor_id, self.camera_id, getattr(self, 'role', 'entry'), now_iso)
-                    self.engine.unique_cache.append(matched_visitor)
-                    self.engine.unique_cache_by_id[visitor_id] = matched_visitor
-                    self.engine.add_to_gallery(matched_visitor, emb)
-                    self.engine._promote_to_daily_hot(matched_visitor, live_emb=emb, rebuild=True)
-                    self.engine.sighting_cooldowns[(visitor_id, self.camera_id)] = now_epoch
-                    if gender_locked_flag:
-                        self.engine.locked_genders.add(visitor_id)
-
-                    sighting_conf = float(max_vis_sim) if (matched_visitor and max_vis_sim > 0) else float(det_score)
-
-                    # Defer database insert if low/medium confidence single frame to eliminate 1-frame transient noise
-                    if matched_blacklist is not None or quality_score >= 38.0 or det_score >= 0.82:
-                        matched_visitor['db_committed'] = True
-                        self.engine.async_db_execute("""
-                            INSERT INTO unique_visitors (id, gender, gender_confidence, age, embedding_json, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, blacklist_reason, gender_locked, emp_code, name, department, designation, is_enrolled, org_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
-                        """, (visitor_id, gender, gender_conf, age, json.dumps(emb.tolist()), reg_avatar, json.dumps(crops_list), now_iso, now_iso, self.camera_id, 1 if gender_locked_flag else 0, visitor_id, emp_name, emp_dept, matched_visitor.get('designation', 'Staff Member'), is_enr, active_org))
-                        self.engine.async_db_execute("""
-                            INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-                        """, (visitor_id, self.camera_id, now_iso, gender, sighting_conf, reg_photo_b64, reg_face_b64, active_org))
-                    else:
-                        matched_visitor['db_committed'] = False
-                        matched_visitor['pending_db_record'] = (visitor_id, gender, gender_conf, age, json.dumps(emb.tolist()), reg_avatar, json.dumps(crops_list), now_iso, now_iso, self.camera_id, 1 if gender_locked_flag else 0, visitor_id, emp_name, emp_dept, matched_visitor.get('designation', 'Staff Member'), is_enr, active_org)
-                        matched_visitor['pending_sighting_record'] = (visitor_id, self.camera_id, now_iso, gender, sighting_conf, reg_photo_b64, reg_face_b64, active_org)
+                trk.setdefault('history', collections.deque(maxlen=45)).append((now_epoch, sx + sw / 2.0, sy + sh / 2.0, sw, sh, (sx, sy, sw, sh)))
             else:
-                # Existing Visitor Matched
-                visitor_id = matched_visitor['id']
+                # Re-attach briefly occluded resolved track within 0.8s & 35px
+                inherited_trk = None
+                for old_trk in getattr(self, 'recently_closed_tracks', []):
+                    if (now_epoch - old_trk.get('last_seen_epoch', 0)) <= 0.8 and old_trk.get('matched_ever'):
+                        ob = old_trk['bbox']
+                        ocx, ocy = ob[0] + ob[2] / 2.0, ob[1] + ob[3] / 2.0
+                        if bbox_iou((x, y, w, h), ob) >= 0.20 or math.hypot(cx - ocx, cy - ocy) < (35.0 * res_scale):
+                            inherited_trk = old_trk
+                            break
 
-                if not matched_visitor.get('db_committed') and matched_visitor.get('pending_db_record'):
-                    matched_visitor['db_committed'] = True
-                    p_rec = matched_visitor.pop('pending_db_record', None)
-                    p_sig = matched_visitor.pop('pending_sighting_record', None)
-                    self.engine.sighting_cooldowns[(visitor_id, self.camera_id)] = now_epoch
-                    if p_rec:
-                        self.engine.async_db_execute("""
-                            INSERT INTO unique_visitors (id, gender, gender_confidence, age, embedding_json, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, blacklist_reason, gender_locked, emp_code, name, department, designation, is_enrolled, org_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
-                        """, p_rec)
-                    if p_sig:
-                        self.engine.async_db_execute("""
-                            INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-                        """, p_sig)
-
-                # Check Cross-Camera Transit
-                last_cam = matched_visitor.get('last_camera')
-                if last_cam and last_cam != self.camera_id:
-                    prev_seen_epoch = matched_visitor.get('last_seen_epoch', 0)
-                    transit_elapsed = now_epoch - prev_seen_epoch
-
-                    curr_cam_role = str(getattr(self, 'role', '') or CAMERA_SOURCES.get(self.camera_id, {}).get('role', '')).lower()
-                    is_boundary_camera = (curr_cam_role in ('entry', 'exit')) or ('entry' in self.camera_id.lower()) or ('exit' in self.camera_id.lower())
-
-                    # For entry and exit checkpoints (attendance gates), NEVER drop cross-camera events,
-                    # because walking past an exit/entry door within 2-5 seconds of leaving a room is normal and must be logged!
-                    # For internal cameras, only suppress if less than 1.5 seconds to prevent single-frame multi-camera flutter.
-                    if not is_boundary_camera and transit_elapsed < 1.5:
-                        matched_visitor['last_seen'] = now_iso
-                        matched_visitor['last_seen_epoch'] = now_epoch
-                    else:
-                        is_transit = True
-                        prev_cam_name = CAMERA_SOURCES.get(last_cam, {}).get('name', last_cam)
-                        curr_name = self.name
-
-                        # Calculate transit duration
-                        duration_mins = max(1, int(transit_elapsed / 60))
-
-                        matched_visitor['previous_camera'] = last_cam
-                        matched_visitor['previous_camera_name'] = prev_cam_name
-                        matched_visitor['last_camera'] = self.camera_id
-                        matched_visitor['last_seen'] = now_iso
-                        matched_visitor['last_seen_epoch'] = now_epoch
-
-                        # Broadcast transit event with 60s cooldown
-                        live_body_crop = get_photo_b64() or matched_visitor.get('photo_b64', '')
-                        transit_event = {
-                            'visitor_id': visitor_id,
-                            'name': matched_visitor.get('name') or visitor_id,
-                            'gender': matched_visitor.get('gender', 'unknown'),
-                            'from_camera': prev_cam_name,
-                            'to_camera': curr_name,
-                            'duration_mins': duration_mins,
-                            'photo_b64': live_body_crop,
-                            'timestamp': get_ist_str("%I:%M:%S %p IST"),
-                            'org_id': cam_org
-                        }
-                        last_tr = self.engine.transit_cooldowns.get(visitor_id, 0)
-                        if (now_epoch - last_tr) >= 60.0:
-                            self.engine.transit_cooldowns[visitor_id] = now_epoch
-                            self.engine._broadcast_transit(transit_event)
-
-                        self.engine.async_db_execute("""
-                            UPDATE unique_visitors
-                            SET previous_camera = ?, previous_camera_name = ?, last_camera = ?, last_seen = ?
-                            WHERE id = ?
-                        """, (last_cam, prev_cam_name, self.camera_id, now_iso, visitor_id))
-
-                        # Cross-camera transit: seal previous camera sessions for this visitor
-                        for k in list(self.engine.active_camera_sessions.keys()):
-                            if k[0] == visitor_id:
-                                del self.engine.active_camera_sessions[k]
-
-                        # Insert new sighting waypoint at the new camera asynchronously (zero camera-thread SQLite lock)
-                        sighting_conf = float(max_vis_sim) if (matched_visitor and max_vis_sim > 0) else float(det_score)
-                        self.engine._append_daily_sighting_cache(visitor_id, self.camera_id, now_iso)
-                        self.engine.async_db_execute("""
-                            INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
-                            VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-                        """, (visitor_id, self.camera_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, get_photo_b64() or matched_visitor.get('photo_b64', ''), get_face_b64(), 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
-
-                        self.engine.active_camera_sessions[(visitor_id, self.camera_id)] = {
-                            'sighting_id': None,
-                            'start_epoch': now_epoch,
-                            'start_iso': now_iso,
-                            'last_seen_epoch': now_epoch,
-                            'last_seen_iso': now_iso,
-                            'dwell_mins': 1,
-                            'last_db_update': now_epoch
-                        }
-                else:
-                    matched_visitor['last_camera'] = self.camera_id
-                    matched_visitor['last_seen'] = now_iso
-                    matched_visitor['last_seen_epoch'] = now_epoch
-
-                    session_key = (visitor_id, self.camera_id)
-                    session = self.engine.active_camera_sessions.get(session_key)
-
-                    # Option 2: 5-minute (300 seconds) threshold for absence vs continuous presence
-                    is_within_5_mins = (session is not None and (now_epoch - session.get('last_seen_epoch', 0)) <= 300.0)
-
-                    sighting_conf = float(max_vis_sim) if (matched_visitor and max_vis_sim > 0) else float(det_score)
-                    if is_within_5_mins:
-                        # CONTINUOUS PRESENCE AT SAME CAMERA: Update existing waypoint (DO NOT INSERT NEW ROW!)
-                        session['last_seen_epoch'] = now_epoch
-                        session['last_seen_iso'] = now_iso
-                        dwell = max(1, int((now_epoch - session['start_epoch']) / 60))
-                        session['dwell_mins'] = dwell
-
-                        # Debounce DB write to every 10 seconds to keep performance ultra-high
-                        if (now_epoch - session.get('last_db_update', 0)) >= 10.0:
-                            session['last_db_update'] = now_epoch
-                            sig_id = session.get('sighting_id')
-                            if sig_id:
-                                self.engine.async_db_execute("""
-                                    UPDATE visitor_sightings
-                                    SET last_seen = ?, dwell_mins = ?, confidence = MAX(confidence, ?)
-                                    WHERE id = ?
-                                """, (now_iso, dwell, sighting_conf, sig_id))
-                            elif session.get('start_iso'):
-                                self.engine.async_db_execute("""
-                                    UPDATE visitor_sightings
-                                    SET last_seen = ?, dwell_mins = ?, confidence = MAX(confidence, ?)
-                                    WHERE visitor_id = ? AND camera_id = ? AND timestamp = ?
-                                """, (now_iso, dwell, sighting_conf, visitor_id, self.camera_id, session['start_iso']))
-                    else:
-                        # RETURN AFTER > 5 MINS ABSENCE: Seal old and start new waypoint asynchronously
-                        for k in list(self.engine.active_camera_sessions.keys()):
-                            if k[0] == visitor_id:
-                                del self.engine.active_camera_sessions[k]
-
-                        self.engine._append_daily_sighting_cache(visitor_id, self.camera_id, now_iso)
-                        self.engine.async_db_execute("""
-                            INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
-                            VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-                        """, (visitor_id, self.camera_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, get_photo_b64() or matched_visitor.get('photo_b64', ''), get_face_b64(), 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
-
-                        self.engine.active_camera_sessions[session_key] = {
-                            'sighting_id': None,
-                            'start_epoch': now_epoch,
-                            'start_iso': now_iso,
-                            'last_seen_epoch': now_epoch,
-                            'last_seen_iso': now_iso,
-                            'dwell_mins': 1,
-                            'last_db_update': now_epoch
-                        }
-
-                self.engine.record_attendance_event(visitor_id, self.camera_id, getattr(self, 'role', 'entry'), now_iso)
-
-                # Dynamic Gender Consensus & Multi-Sample Correction
-                # Priority order: manual UI lock > auto-lock > vote consensus
-                # Once gender_locked=True (by user OR auto), it is NEVER overwritten by votes again
-                if visitor_id in self.engine.locked_genders or matched_visitor.get('gender_locked'):
-                    # LOCKED: respect the stored gender unconditionally — no vote processing at all
-                    consensus_gender = matched_visitor.get('gender', 'male')
-                else:
-                    if visitor_id not in self.engine.gender_votes:
-                        self.engine.gender_votes[visitor_id] = collections.deque([(matched_visitor.get('gender', instant_gender or 'male'), 0.85)], maxlen=30)
-                    if instant_gender is not None and gender_conf >= 0.50:
-                        self.engine.gender_votes[visitor_id].append((instant_gender, gender_conf))
-
-                    male_score = sum(c for g, c in self.engine.gender_votes[visitor_id] if g == 'male')
-                    female_score = sum(c for g, c in self.engine.gender_votes[visitor_id] if g == 'female')
-
-                    # Consensus based on cumulative multi-sample evidence
-                    if female_score >= male_score:
-                        consensus_gender = 'female'
-                    else:
-                        consensus_gender = 'male'
-
-                    # Only write to DB when consensus differs AND visitor is definitely NOT manually locked
-                    if consensus_gender != matched_visitor['gender'] and not matched_visitor.get('gender_locked'):
-                        matched_visitor['gender'] = consensus_gender
-                        self.engine.async_db_execute('UPDATE unique_visitors SET gender = ?, age = ?, last_seen = ? WHERE id = ?',
-                                                     (consensus_gender, age, now_iso, visitor_id))
-
-                    # AUTO-LOCK: Only auto-lock if winning gender holds >= 80% of total score over 25+ votes
-                    # Never auto-lock aggressively on close calls
-                    total_votes = len(self.engine.gender_votes[visitor_id])
-                    total_score = male_score + female_score
-                    if total_votes >= 25 and total_score > 0 and not matched_visitor.get('gender_locked'):
-                        win_score = max(male_score, female_score)
-                        if win_score / total_score >= 0.80:
-                            self.engine.locked_genders.add(visitor_id)
-                            matched_visitor['gender_locked'] = True
-                            self.engine.async_db_execute(
-                                'UPDATE unique_visitors SET gender = ?, gender_locked = 1, last_seen = ? WHERE id = ?',
-                                (consensus_gender, now_iso, visitor_id)
-                            )
-
-                gender = matched_visitor['gender']
-
-                # EXIT CAMERA: Do NOT append exit embeddings or overwrite avatar with exit frames!
-                if not is_exit_camera:
-                    crops = matched_visitor.get('crops', [])
-                    if not isinstance(crops, list):
-                        crops = [crops] if crops else []
-
-                    vis_embs = matched_visitor.get('embeddings', [matched_visitor.get('embedding')])
-                    vis_embs = [ve for ve in vis_embs if ve is not None]
-                    anchor_emb = vis_embs[0] if vis_embs else matched_visitor.get('embedding')
-
-                    # STRICT BIOMETRIC PURITY GATE:
-                    # New crop/avatar MUST match the visitor's anchor embedding >= 0.65!
-                    # If this condition is not met, this frame MUST NOT pollute this profile's crops or embeddings!
-                    biometric_pure = (anchor_emb is not None and cosine_sim(emb, anchor_emb) >= 0.65)
-
-                    if biometric_pure and is_sharp and quality_score >= 32.0 and det_score >= 0.78:
-                        last_crop_epoch = matched_visitor.get('last_crop_epoch', 0)
-                        crop_cooldown_ok = (now_epoch - last_crop_epoch) >= 20.0
-                        if crop_cooldown_ok and len(crops) < 8:
-                            face_b64 = get_face_b64()
-                            if face_b64 and face_b64 not in crops:
-                                crops.append(face_b64)
-                                matched_visitor['crops'] = crops[:8]
-                                matched_visitor['last_crop_epoch'] = now_epoch
-                                if len(vis_embs) < 5:
-                                    matched_visitor['embeddings'].append(emb)
-                                    self.engine.add_to_gallery(matched_visitor, emb)
-                                self.engine.async_db_execute(
-                                    'UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ?',
-                                    (json.dumps(crops[:8]), now_iso, visitor_id)
-                                )
-
-                matched_visitor['last_seen'] = now_iso
-                matched_visitor['last_seen_epoch'] = now_epoch
-                self.engine._promote_to_daily_hot(
-                    matched_visitor,
-                    live_emb=(emb if (is_sharp and quality_score >= 32.0 and det_score >= 0.78) else None)
-                )
-
-            # Final Blacklist Evaluation
-            is_blacklisted = False
-            threat_name = None
-            threat_reason = None
-            threat_id = None
-
-            if matched_blacklist is not None:
-                is_blacklisted = True
-                threat_name = matched_blacklist['name']
-                threat_reason = matched_blacklist['reason']
-                threat_id = matched_blacklist['id']
-            elif visitor_id in self.engine.blacklisted_visitor_ids or (matched_visitor and matched_visitor.get('is_blacklisted')):
-                is_blacklisted = True
-                threat_name = (matched_visitor.get('name') if matched_visitor else None) or visitor_id
-                threat_reason = (matched_visitor.get('blacklist_reason') if matched_visitor else None) or "Security Watchlist"
-                threat_id = visitor_id
-
-            if is_blacklisted:
-                target_key = (threat_id or visitor_id).strip().lower()
-                # Target MUST REMAIN RED on CCTV HUD! Never reset is_blacklisted = False
-                now_ep = time.time()
-                hist_key = (target_key, self.camera_id)
-                last_logged = self.engine.blacklist_sighting_history.get(hist_key, 0)
-                bl_photo = get_photo_b64() or (matched_visitor.get('photo_b64') if matched_visitor else None)
-                if (now_ep - last_logged) > 20.0:
-                    self.engine.blacklist_sighting_history[hist_key] = now_ep
-                    self.engine.async_db_execute("""
-                        INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, is_blacklisted)
-                        VALUES (?, ?, ?, ?, ?, ?, 1)
-                    """, (visitor_id, self.camera_id, now_iso, gender, det_score, bl_photo))
-
-                # dismissed_targets ONLY suppresses repeating audio/modal popup notifications
-                is_dismissed = (target_key in self.engine.dismissed_targets) or (threat_name and threat_name.strip().lower() in self.engine.dismissed_targets)
-                last_alert_ts = last_alert_time.get(target_key, 0)
-                if not is_dismissed and (now_ep - last_alert_ts) > 15.0:
-                        last_alert_time[target_key] = now_ep
-                        alert_payload = {
-                            'id': f"ALT-{uuid.uuid4().hex[:8].upper()}",
-                            'watchlist_id': threat_id or visitor_id,
-                            'person_name': threat_name or visitor_id,
-                            'reason': threat_reason or "Barred from Hospital Premises",
-                            'camera_id': self.camera_id,
-                            'camera_name': self.name,
-                            'confidence': det_score,
-                            'photo_b64': bl_photo,
-                            'timestamp': get_ist_str("%I:%M:%S %p IST")
-                        }
-                        self.engine._broadcast_alert(alert_payload)
-                        self.engine.async_db_execute("""
-                            INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
-                        """, (
-                            alert_payload['id'],
-                            alert_payload['watchlist_id'],
-                            alert_payload['person_name'],
-                            alert_payload['reason'],
-                            alert_payload['camera_id'],
-                            alert_payload['camera_name'],
-                            alert_payload['confidence'],
-                            alert_payload['photo_b64'],
-                            now_iso
-                        ))
-
-            # Check Zone Intrusion for Employee / Visitor
-            is_zone_intrusion = False
-            target_profile = matched_visitor or self.engine.unique_cache_by_id.get(visitor_id)
-            if target_profile:
-                restr_cams = target_profile.get('restricted_cameras') or []
-                if isinstance(restr_cams, str):
-                    try:
-                        restr_cams = json.loads(restr_cams)
-                    except Exception:
-                        restr_cams = []
-                is_zone_intrusion = bool(
-                    self.camera_id in restr_cams or 
-                    getattr(self, 'name', '') in restr_cams or 
-                    any(c.lower() in (self.camera_id.lower(), getattr(self, 'name', '').lower()) for c in restr_cams if isinstance(c, str))
-                )
-                if is_zone_intrusion:
-                    now_ep = time.time()
-                    int_key = (visitor_id, self.camera_id)
-                    last_int_ts = getattr(self.engine, 'last_zone_intrusion_time', {}).get(int_key, 0)
-                    if (now_ep - last_int_ts) > 120.0:
-                        if not hasattr(self.engine, 'last_zone_intrusion_time'):
-                            self.engine.last_zone_intrusion_time = {}
-                        self.engine.last_zone_intrusion_time[int_key] = now_ep
-                        int_id = f"ZON-{uuid.uuid4().hex[:8].upper()}"
-                        int_photo = get_photo_b64() or target_profile.get('photo_b64')
-                        emp_n = target_profile.get('name') or visitor_id
-                        emp_dept = target_profile.get('department') or 'General Staff'
-                        self.engine.log_zone_intrusion(
-                            intrusion_id=int_id,
-                            employee_id=visitor_id,
-                            employee_name=emp_n,
-                            department=emp_dept,
-                            camera_id=self.camera_id,
-                            camera_name=self.name,
-                            timestamp=now_iso,
-                            date=get_ist_date_str(),
-                            photo_b64=int_photo
-                        )
-
-            if best_track_id is not None and best_track_id in self.active_tracks:
-                track_id = best_track_id
-                trk = self.active_tracks[track_id]
-                trk['visitor_id'] = visitor_id
-                trk['is_blacklisted'] = is_blacklisted
-                trk['threat_name'] = threat_name
-                trk['reason'] = threat_reason
-                trk['is_transit'] = is_transit
-                trk['prev_camera_name'] = prev_cam_name
-                trk['gender'] = gender
-                trk['age'] = age
-                trk['is_zone_intrusion'] = is_zone_intrusion
-            else:
-                # Create New Track for newly registered or matched person
                 track_id = self.next_track_id
                 self.next_track_id += 1
                 hist = collections.deque(maxlen=45)
                 hist.append((now_epoch, cx, cy, w, h, (x, y, w, h)))
-                self.active_tracks[track_id] = {
+                trk = {
                     'bbox': (x, y, w, h),
                     'history': hist,
-                    'bl_consecutive_hits': 1 if is_blacklisted else 0,
+                    'bl_consecutive_hits': inherited_trk.get('bl_consecutive_hits', 0) if inherited_trk else 0,
                     'last_seen': now,
                     'missed': 0,
-                    'visitor_id': visitor_id,
-                    'is_blacklisted': is_blacklisted,
-                    'threat_name': threat_name,
-                    'reason': threat_reason,
-                    'is_transit': is_transit,
-                    'prev_camera_name': prev_cam_name,
-                    'gender': gender,
-                    'age': age,
-                    'is_zone_intrusion': is_zone_intrusion
+                    'visitor_id': inherited_trk.get('visitor_id') if inherited_trk else None,
+                    'matched_ever': bool(inherited_trk),
+                    'is_blacklisted': inherited_trk.get('is_blacklisted', False) if inherited_trk else False,
+                    'threat_name': inherited_trk.get('threat_name') if inherited_trk else None,
+                    'reason': inherited_trk.get('reason') if inherited_trk else None,
+                    'is_transit': inherited_trk.get('is_transit', False) if inherited_trk else False,
+                    'prev_camera_name': inherited_trk.get('prev_camera_name') if inherited_trk else None,
+                    'gender': inherited_trk.get('gender', 'male') if inherited_trk else 'male',
+                    'age': inherited_trk.get('age', 28) if inherited_trk else 28,
+                    'is_zone_intrusion': inherited_trk.get('is_zone_intrusion', False) if inherited_trk else False,
+                    'top_snapshots': [],
+                    'early_dispatched': False,
+                    'upgrade_dispatched': False,
+                    'final_dispatched': False,
+                    'unmatched_logged': False,
+                    'dispatched_rank': 0.0,
+                    'last_dispatch_epoch': 0.0,
                 }
-            matched_track_ids.add(track_id)
+                self.active_tracks[track_id] = trk
 
-        # Age out stale tracks: allow up to 2.5 seconds (or 25 missed frames) for stable walking continuity
+            matched_track_ids.add(track_id)
+            cur_vid = trk.get('visitor_id')
+
+            if trk.get('matched_ever') and cur_vid and cur_vid not in ('UNREGISTERED', 'UNTRACKED_EXIT'):
+                # Resolved track: periodic keyframe refresh + continuous dwell heartbeat
+                session = self.engine.active_camera_sessions.get((cur_vid, self.camera_id))
+                if session is not None and (now_epoch - session.get('last_seen_epoch', 0)) <= 300.0:
+                    session['last_seen_epoch'] = now_epoch
+                    session['last_seen_iso'] = now_iso
+                    dwell = max(1, int((now_epoch - session['start_epoch']) / 60))
+                    session['dwell_mins'] = dwell
+                    if (now_epoch - session.get('last_db_update', 0)) >= 10.0 and session.get('start_iso'):
+                        session['last_db_update'] = now_epoch
+                        self.engine.async_db_execute("""
+                            UPDATE visitor_sightings SET last_seen = ?, dwell_mins = ?
+                            WHERE visitor_id = ? AND camera_id = ? AND timestamp = ?
+                        """, (now_iso, dwell, cur_vid, self.camera_id, session['start_iso']))
+                if (now_epoch - trk.get('last_crop_epoch', 0)) >= 20.0:
+                    is_sharp, quality_score = self.engine._is_sharp_face_crop(face_crop, face, det_score)
+                    if is_sharp and quality_score >= 32.0 and det_score >= 0.78:
+                        v_obj = self.engine.unique_cache_by_id.get(cur_vid)
+                        if v_obj is not None:
+                            crops = v_obj.get('crops', [])
+                            if not isinstance(crops, list):
+                                crops = [crops] if crops else []
+                            if len(crops) < 8:
+                                ok, buf = cv2.imencode('.jpg', face_crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
+                                if ok:
+                                    face_b64 = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode()}"
+                                    if face_b64 not in crops:
+                                        crops.append(face_b64)
+                                        v_obj['crops'] = crops[:8]
+                                        trk['last_crop_epoch'] = now_epoch
+                                        self.engine.async_db_execute('UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ?', (json.dumps(crops[:8]), now_iso, cur_vid))
+                continue
+
+            # Unmatched track: capture & rank best face+body snapshots across entire walk-in trajectory
+            snap_ok, quality_score, _ = self.engine._score_capture_snapshot(face_crop, face, det_score)
+            if not snap_ok:
+                continue
+
+            snap_rank = quality_score * (0.65 + 0.35 * det_score) * min(2.2, float(w) / max(36.0 * res_scale, 1.0))
+            snaps = trk.setdefault('top_snapshots', [])
+            if len(snaps) < 2 or snap_rank > snaps[-1]['snap_rank']:
+                pad_x = int(w * 0.90)
+                pad_top = int(h * 0.30)
+                pad_bot = int(h * 2.80)
+                bx1, bx2 = max(0, x - pad_x), min(W_f, x + w + pad_x)
+                by1, by2 = max(0, y - pad_top), min(H_f, y + h + pad_bot)
+                body_crop = frame[by1:by2, bx1:bx2].copy() if by2 > by1 and bx2 > bx1 else face_crop.copy()
+                body_face = face.copy()
+                body_face[0] -= bx1
+                body_face[1] -= by1
+                for li in range(4, min(14, len(body_face)), 2):
+                    body_face[li] -= bx1
+                    body_face[li + 1] -= by1
+                snap_obj = {
+                    'w': w, 'h': h,
+                    'det_score': det_score,
+                    'quality_score': quality_score,
+                    'snap_rank': snap_rank,
+                    'timestamp_iso': now_iso,
+                    'epoch': now_epoch,
+                    'face_crop': face_crop.copy(),
+                    'body_crop': body_crop,
+                    'body_face': body_face,
+                    'arcface_chw': self.engine._prep_arcface_blob(frame, face),
+                }
+                if len(snaps) == 0:
+                    snaps.append(snap_obj)
+                elif len(snaps) == 1:
+                    snaps.append(snap_obj)
+                    snaps.sort(key=lambda s: s['snap_rank'], reverse=True)
+                else:
+                    # Preserve diverse timing between top #1 and #2 when possible (>= 0.20s apart)
+                    if abs(now_epoch - snaps[0]['epoch']) < 0.20 and snap_rank > snaps[0]['snap_rank']:
+                        snaps[0] = snap_obj
+                    else:
+                        snaps[1] = snap_obj
+                    snaps.sort(key=lambda s: s['snap_rank'], reverse=True)
+
+            if snaps:
+                best_s = snaps[0]
+                if not trk.get('early_dispatched') and best_s['w'] >= int(round(42 * res_scale)) and best_s['det_score'] >= 0.58 and best_s['quality_score'] >= 18.0:
+                    trk['early_dispatched'] = True
+                    trk['dispatched_rank'] = best_s['snap_rank']
+                    trk['last_dispatch_epoch'] = now_epoch
+                    try:
+                        self.engine.capture_queue.put_nowait({
+                            'pipeline': self, 'track_id': track_id, 'track_ref': trk,
+                            'snapshots': list(snaps), 'is_final': False,
+                            'org_id': cam_org, 'camera_id': self.camera_id,
+                            'camera_name': self.name, 'camera_role': cam_role_val,
+                            'is_exit_camera': is_exit_camera,
+                        })
+                    except queue.Full:
+                        pass
+                elif trk.get('early_dispatched') and not trk.get('matched_ever') and not trk.get('upgrade_dispatched'):
+                    if (now_epoch - trk.get('last_dispatch_epoch', 0)) >= 0.35 and best_s['snap_rank'] > trk.get('dispatched_rank', 0) * 1.25:
+                        trk['upgrade_dispatched'] = True
+                        trk['dispatched_rank'] = best_s['snap_rank']
+                        trk['last_dispatch_epoch'] = now_epoch
+                        try:
+                            self.engine.capture_queue.put_nowait({
+                                'pipeline': self, 'track_id': track_id, 'track_ref': trk,
+                                'snapshots': list(snaps), 'is_final': False,
+                                'org_id': cam_org, 'camera_id': self.camera_id,
+                                'camera_name': self.name, 'camera_role': cam_role_val,
+                                'is_exit_camera': is_exit_camera,
+                            })
+                        except queue.Full:
+                            pass
+
+        # Age out stale tracks and guarantee final best-frame recognition dispatch for unresolved tracks
         stale_ids = []
         for tid, trk in list(self.active_tracks.items()):
             if tid not in matched_track_ids:
                 trk['missed'] = trk.get('missed', 0) + 1
-                if trk['missed'] > 25 or (now - trk['last_seen']) > 2.5:
+                if trk['missed'] > 20 or (now - trk['last_seen']) > 2.0:
                     stale_ids.append(tid)
 
         for tid in stale_ids:
@@ -1878,13 +1295,18 @@ class CameraStreamPipeline:
             if popped:
                 popped['last_seen_epoch'] = now_epoch
                 self.recently_closed_tracks.append(popped)
-                # If an uncommitted transient track died without confirmation, discard from cache
-                p_vid = popped.get('visitor_id')
-                if p_vid and p_vid in self.engine.unique_cache_by_id:
-                    v_obj = self.engine.unique_cache_by_id[p_vid]
-                    if not v_obj.get('db_committed') and v_obj.get('pending_db_record'):
-                        self.engine.unique_cache_by_id.pop(p_vid, None)
-                        self.engine.unique_cache = [v for v in self.engine.unique_cache if v.get('id') != p_vid]
+                if not popped.get('matched_ever') and popped.get('top_snapshots') and not popped.get('final_dispatched'):
+                    popped['final_dispatched'] = True
+                    try:
+                        self.engine.capture_queue.put_nowait({
+                            'pipeline': self, 'track_id': tid, 'track_ref': popped,
+                            'snapshots': list(popped['top_snapshots']), 'is_final': True,
+                            'org_id': cam_org, 'camera_id': self.camera_id,
+                            'camera_name': self.name, 'camera_role': cam_role_val,
+                            'is_exit_camera': is_exit_camera,
+                        })
+                    except queue.Full:
+                        pass
 
         # Render Bounding Boxes & HUD from Active Tracks (smooth persistent follow-up)
         current_hud_boxes = []
@@ -1897,13 +1319,13 @@ class CameraStreamPipeline:
             t_transit = trk.get('is_transit')
             t_gender = trk.get('gender', 'male')
             t_age = trk.get('age', 28)
-            t_vid = trk.get('visitor_id', '')
+            t_vid = trk.get('visitor_id') or ''
             t_threat = trk.get('threat_name')
             t_prev = trk.get('prev_camera_name')
 
-            v_profile = self.engine.unique_cache_by_id.get(t_vid, {})
+            v_profile = self.engine.unique_cache_by_id.get(t_vid, {}) if t_vid else {}
             reg_name = v_profile.get('name')
-            is_enrolled_person = bool(v_profile.get('is_enrolled') or (reg_name and not reg_name.startswith('EMP-') and not reg_name.startswith('Target')))
+            is_enrolled_person = bool(v_profile.get('is_enrolled') or (reg_name and not str(reg_name).startswith('EMP-') and not str(reg_name).startswith('Target')))
             emp_display_title = reg_name if is_enrolled_person else t_vid
             is_camera_exit = (getattr(self, 'role', None) == 'exit') if getattr(self, 'role', None) else ('exit' in self.camera_id.lower() or 'exit' in self.name.lower())
 
@@ -1926,6 +1348,10 @@ class CameraStreamPipeline:
                 color = (30, 30, 235)  # Alert Red Bounding Box
                 tag = f"RESTRICTED INTRUSION: {emp_display_title.upper()}"
                 tag_bg = (20, 20, 200)
+            elif not t_vid:
+                color = (0, 200, 255)  # Amber / Capturing
+                tag = "CAPTURING FACE..."
+                tag_bg = (20, 110, 160)
             elif is_camera_exit or t_vid == 'UNTRACKED_EXIT':
                 color = (240, 140, 30)  # Sky Cyan Blue / Departure
                 if is_enrolled_person:
@@ -2214,6 +1640,10 @@ class FaceTrackerEngine:
         self.db_thread = threading.Thread(target=self._db_writer_loop, daemon=True)
         self.db_thread.start()
 
+        # Decoupled Capture-First -> Background Recognition Queue
+        self.capture_queue = queue.Queue(maxsize=1000)
+        self.recent_unmatched_embs = collections.deque(maxlen=30)
+
         # Background automated shift conclusion check-out engine
         self.auto_checkout_enabled = self._load_setting('auto_checkout_enabled', '1') in ('1', 'true', 'True', 'yes', 'on')
         self.auto_checkout_buffer_mins = int(self._load_setting('auto_checkout_buffer_mins', '30'))
@@ -2221,6 +1651,9 @@ class FaceTrackerEngine:
         self.auto_checkout_thread.start()
 
         self._load_caches_from_db()
+        # Start recognition worker AFTER caches & gallery matrices are loaded
+        self.recognition_worker_thread = threading.Thread(target=self._recognition_worker_loop, daemon=True)
+        self.recognition_worker_thread.start()
         # Disabled automatic dummy staff & attendance seeding
         # self._seed_staff_and_30d_attendance()
 
@@ -2635,6 +2068,63 @@ class FaceTrackerEngine:
         except Exception:
             return False, 0.0
 
+    def _score_capture_snapshot(self, face_crop: np.ndarray, face_coords: np.ndarray, det_score: float):
+        """Permissive Stage-1 corridor capture scorer: keeps distant/walking tracks alive while ranking crispness."""
+        if face_crop is None or face_crop.size == 0 or det_score < 0.40:
+            return False, 0.0, 0.0
+        w, h = int(face_coords[2]), int(face_coords[3])
+        if w < 18 or h < 22:
+            return False, 0.0, 0.0
+        aspect = float(w) / max(float(h), 1.0)
+        if aspect < 0.58 or aspect > 1.32:
+            return False, 0.0, 0.0
+        if len(face_coords) < 14:
+            return False, 0.0, 0.0
+
+        re_x, re_y = face_coords[4], face_coords[5]
+        le_x, le_y = face_coords[6], face_coords[7]
+        nt_x, nt_y = face_coords[8], face_coords[9]
+        rcm_x, rcm_y = face_coords[10], face_coords[11]
+        lcm_x, lcm_y = face_coords[12], face_coords[13]
+        eye_dx = le_x - re_x
+        if eye_dx <= 3.5 or abs(le_y - re_y) > eye_dx * 0.92:
+            return False, 0.0, 0.0
+        eye_dist = math.hypot(eye_dx, abs(le_y - re_y))
+        eye_ratio = eye_dist / max(float(w), 1.0)
+        if eye_ratio < 0.14 or eye_ratio > 0.75:
+            return False, 0.0, 0.0
+        mouth_dx = lcm_x - rcm_x
+        if mouth_dx <= 1.8 or abs(lcm_y - rcm_y) > max(mouth_dx * 0.92, 9.0):
+            return False, 0.0, 0.0
+        d_re_nose = math.hypot(nt_x - re_x, nt_y - re_y)
+        d_le_nose = math.hypot(nt_x - le_x, nt_y - le_y)
+        if min(d_re_nose, d_le_nose) / max(d_re_nose, d_le_nose, 1e-4) < 0.22:
+            return False, 0.0, 0.0
+        eye_avg_y = (re_y + le_y) / 2.0
+        mouth_y = (rcm_y + lcm_y) / 2.0
+        if (nt_y - eye_avg_y) < (0.04 * eye_dist) or (mouth_y - nt_y) < (0.04 * eye_dist):
+            return False, 0.0, 0.0
+        h_ratio = (mouth_y - eye_avg_y) / max(float(h), 1.0)
+        if h_ratio < 0.22 or h_ratio > 0.90:
+            return False, 0.0, 0.0
+
+        try:
+            gray = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
+            mean_v = float(np.mean(gray))
+            if mean_v < 18.0 or mean_v > 244.0:
+                return False, 0.0, 0.0
+            ch, cw = gray.shape[:2]
+            inner_gray = gray[int(ch * 0.15):int(ch * 0.85), int(cw * 0.15):int(cw * 0.85)]
+            if inner_gray.size == 0:
+                inner_gray = gray
+            inner_lap = float(cv2.Laplacian(inner_gray, cv2.CV_64F).var())
+            if inner_lap < 4.0:
+                return False, 0.0, inner_lap
+            quality_score = inner_lap * (float(w) / 40.0)
+            return True, max(quality_score, 8.0), inner_lap
+        except Exception:
+            return False, 0.0, 0.0
+
     def _decode_gender_age_row(self, preds_row):
         """Decode one ONNX genderage output row into (f_prob, m_prob, age)."""
         gender_preds = preds_row[:2]
@@ -2743,6 +2233,541 @@ class FaceTrackerEngine:
                 c = candidates[idx]
                 results[idx] = self._estimate_gender_and_age(frame, c['face'], c['face_crop'], camera_id, c.get('body_crop'))
         return results
+
+    def _extract_embeddings_from_snapshots_batch(self, snaps: list) -> list:
+        """Extract normalized embeddings directly from pre-warped ArcFace CHW blobs + crop fallbacks."""
+        n = len(snaps)
+        if n == 0:
+            return []
+        results = [None] * n
+        if getattr(self, 'arcface_sess', None) is not None:
+            valid_i = []
+            blobs = []
+            for i, s in enumerate(snaps):
+                chw = s.get('arcface_chw')
+                if chw is not None:
+                    valid_i.append(i)
+                    blobs.append(chw)
+            if blobs:
+                try:
+                    batch_tensor = np.stack(blobs, axis=0)
+                    with self.inference_lock:
+                        outs = self.arcface_sess.run(None, {self.arcface_input_name: batch_tensor})[0]
+                    for out_i, orig_i in enumerate(valid_i):
+                        vec = outs[out_i]
+                        norm = float(np.linalg.norm(vec))
+                        if norm > 1e-6:
+                            results[orig_i] = (vec / norm).astype(np.float32)
+                except Exception:
+                    pass
+        for i, s in enumerate(snaps):
+            if results[i] is None:
+                bc = s.get('body_crop')
+                bf = s.get('body_face')
+                if bc is not None and bf is not None:
+                    results[i] = self._extract_embedding(bc, bf)
+        return results
+
+    def _estimate_gender_from_snapshots_batch(self, snaps: list, camera_id: str) -> list:
+        """Estimate (gender, conf, age) in one batched ONNX call using snap face_crop + body_crop."""
+        n = len(snaps)
+        if n == 0:
+            return []
+        results = [None] * n
+        pair_meta = []
+        blobs = []
+        for idx, s in enumerate(snaps):
+            fc = s.get('face_crop')
+            bc = s.get('body_crop')
+            w, h = int(s.get('w', 0)), int(s.get('h', 0))
+            if w < 28 or h < 28 or fc is None or fc.size == 0 or self.gender_sess is None:
+                results[idx] = (None, 0.0, 30)
+                continue
+            head_crop = bc[0:int(bc.shape[0] * 0.48), :] if (bc is not None and bc.size > 0) else None
+            fc_idx = len(blobs)
+            rgb_f = cv2.cvtColor(cv2.resize(fc, (96, 96)), cv2.COLOR_BGR2RGB)
+            blobs.append(np.transpose(rgb_f.astype(np.float32), (2, 0, 1)))
+            if head_crop is not None and head_crop.size > 0:
+                hc_idx = len(blobs)
+                rgb_h = cv2.cvtColor(cv2.resize(head_crop, (96, 96)), cv2.COLOR_BGR2RGB)
+                blobs.append(np.transpose(rgb_h.astype(np.float32), (2, 0, 1)))
+            else:
+                hc_idx = None
+            pair_meta.append((idx, fc, fc_idx, hc_idx))
+
+        if blobs and pair_meta and self.gender_sess is not None:
+            try:
+                batch_tensor = np.stack(blobs, axis=0)
+                with self.inference_lock:
+                    preds = self.gender_sess.run(None, {self.gender_input_name: batch_tensor})[0]
+                for idx, fc, fc_idx, hc_idx in pair_meta:
+                    f_face, m_face, a_face = self._decode_gender_age_row(preds[fc_idx])
+                    if hc_idx is not None:
+                        f_head, m_head, a_head = self._decode_gender_age_row(preds[hc_idx])
+                    else:
+                        f_head, m_head, a_head = 0.5, 0.5, 30
+                    results[idx] = self._resolve_gender_from_scores(fc, f_face, m_face, a_face, f_head, m_head, a_head)
+            except Exception:
+                pass
+
+        for idx in range(n):
+            if results[idx] is None:
+                results[idx] = (None, 0.0, 30)
+        return results
+
+    def _find_best_runner_up(self, sims: np.ndarray, idx_list: list, org_id: str = None):
+        """Return highest-scoring org-matching visitor below matching threshold for unmatched audit."""
+        if sims is None or len(sims) == 0 or not idx_list:
+            return None, 0.0
+        k = min(15, len(sims))
+        part_idx = np.argpartition(sims, -k)[-k:] if len(sims) > k else np.arange(len(sims))
+        top_idx = part_idx[np.argsort(sims[part_idx])[::-1]]
+        for idx in top_idx:
+            vis = idx_list[idx]
+            if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
+                continue
+            return vis, float(sims[idx])
+        return None, 0.0
+
+    def _encode_snapshot_b64(self, snap: dict):
+        """Encode snap face_crop & body_crop lazily into data-URI JPEG strings."""
+        face_b64 = snap.get('_face_b64')
+        photo_b64 = snap.get('_photo_b64')
+        if face_b64 is None:
+            fc = snap.get('face_crop')
+            face_b64 = ""
+            if fc is not None and fc.size > 0:
+                ok, buf = cv2.imencode('.jpg', fc, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                if ok:
+                    face_b64 = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode()}"
+            snap['_face_b64'] = face_b64
+        if photo_b64 is None:
+            bc = snap.get('body_crop')
+            photo_b64 = ""
+            if bc is not None and bc.size > 0:
+                ok, buf = cv2.imencode('.jpg', bc, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                if ok:
+                    photo_b64 = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode()}"
+            if not photo_b64:
+                photo_b64 = face_b64
+            snap['_photo_b64'] = photo_b64
+        return face_b64, photo_b64
+
+    def _record_unmatched_capture(self, job: dict, snap: dict, emb: np.ndarray, gender: str, age: int, best_ru_vis, best_ru_sim: float):
+        """Persist captured unmatched face/body snapshot once per track for visual verification."""
+        if snap.get('det_score', 0) < 0.44 or snap.get('quality_score', 0) < 12.0:
+            return
+        now_ep = time.time()
+        cam_id = job['camera_id']
+        if emb is not None:
+            for prev_ep, prev_cam, prev_emb in self.recent_unmatched_embs:
+                if prev_cam == cam_id and (now_ep - prev_ep) <= 15.0:
+                    if cosine_sim(emb, prev_emb) >= 0.55:
+                        return
+            self.recent_unmatched_embs.append((now_ep, cam_id, emb))
+
+        face_b64, photo_b64 = self._encode_snapshot_b64(snap)
+        if not face_b64 and not photo_b64:
+            return
+        cap_id = f"CAP-{uuid.uuid4().hex[:10].upper()}"
+        near_id = best_ru_vis.get('id') if best_ru_vis else None
+        near_name = (best_ru_vis.get('name') or best_ru_vis.get('id')) if best_ru_vis else None
+        self.async_db_execute("""
+            INSERT INTO unmatched_captures (
+                id, camera_id, camera_name, camera_role, org_id, timestamp,
+                face_b64, photo_b64, det_score, quality_score, best_sim,
+                nearest_visitor_id, nearest_visitor_name, gender, age, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        """, (
+            cap_id, cam_id, job.get('camera_name', cam_id), job.get('camera_role', 'entry'),
+            job.get('org_id') or self.get_active_org(), snap.get('timestamp_iso', get_ist_iso()),
+            face_b64, photo_b64, float(snap.get('det_score', 0)), float(snap.get('quality_score', 0)),
+            float(best_ru_sim or 0.0), near_id, near_name, gender or 'male', int(age or 28)
+        ))
+
+    def _resolve_matched_capture(self, job: dict, snap: dict, matched_visitor: dict, max_vis_sim: float, matched_blacklist, emb: np.ndarray, instant_gender: str, gender_conf: float, age: int):
+        """Apply transit, sighting, attendance, hot-cache promotion, alert, and live track HUD update for a matched capture."""
+        cam_id = job['camera_id']
+        cam_name = job.get('camera_name', cam_id)
+        cam_role = job.get('camera_role', 'entry')
+        is_exit_camera = job.get('is_exit_camera', False)
+        cam_org = job.get('org_id')
+        pipeline = job.get('pipeline')
+        track_ref = job.get('track_ref')
+
+        now_iso = snap.get('timestamp_iso') or get_ist_iso()
+        now_epoch = snap.get('epoch') or time.time()
+        det_score = float(snap.get('det_score', 0.0))
+        quality_score = float(snap.get('quality_score', 0.0))
+        visitor_id = matched_visitor['id']
+        is_transit = False
+        prev_cam_name = None
+
+        if not matched_visitor.get('db_committed') and matched_visitor.get('pending_db_record'):
+            matched_visitor['db_committed'] = True
+            p_rec = matched_visitor.pop('pending_db_record', None)
+            p_sig = matched_visitor.pop('pending_sighting_record', None)
+            self.sighting_cooldowns[(visitor_id, cam_id)] = now_epoch
+            if p_rec:
+                self.async_db_execute("""
+                    INSERT INTO unique_visitors (id, gender, gender_confidence, age, embedding_json, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, blacklist_reason, gender_locked, emp_code, name, department, designation, is_enrolled, org_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
+                """, p_rec)
+            if p_sig:
+                self.async_db_execute("""
+                    INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """, p_sig)
+
+        face_b64, photo_b64 = self._encode_snapshot_b64(snap)
+        last_cam = matched_visitor.get('last_camera')
+        if last_cam and last_cam != cam_id:
+            is_transit = True
+            prev_cam_obj = CAMERA_SOURCES.get(last_cam, {'name': last_cam})
+            prev_cam_name = prev_cam_obj.get('name', last_cam)
+            matched_visitor['previous_camera'] = last_cam
+            matched_visitor['previous_camera_name'] = prev_cam_name
+            matched_visitor['last_camera'] = cam_id
+            matched_visitor['last_seen'] = now_iso
+            matched_visitor['last_seen_epoch'] = now_epoch
+            last_tr = self.transit_cooldowns.get(visitor_id, 0)
+            if (now_epoch - last_tr) >= 60.0:
+                self.transit_cooldowns[visitor_id] = now_epoch
+                self._broadcast_transit({
+                    'visitor_id': visitor_id,
+                    'gender': matched_visitor['gender'],
+                    'age': matched_visitor.get('age', age or 28),
+                    'from_camera': last_cam,
+                    'from_camera_name': prev_cam_name,
+                    'to_camera': cam_id,
+                    'to_camera_name': cam_name,
+                    'dwell_mins': max(1, int((now_epoch - matched_visitor.get('last_seen_epoch', now_epoch)) / 60)),
+                    'timestamp': get_ist_str("%I:%M:%S %p IST"),
+                    'org_id': cam_org
+                })
+            self.async_db_execute("""
+                UPDATE unique_visitors SET previous_camera = ?, previous_camera_name = ?, last_camera = ?, last_seen = ? WHERE id = ?
+            """, (last_cam, prev_cam_name, cam_id, now_iso, visitor_id))
+            for k in list(self.active_camera_sessions.keys()):
+                if k[0] == visitor_id:
+                    del self.active_camera_sessions[k]
+            sighting_conf = float(max_vis_sim) if max_vis_sim > 0 else det_score
+            self._append_daily_sighting_cache(visitor_id, cam_id, now_iso)
+            self.async_db_execute("""
+                INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+            """, (visitor_id, cam_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, photo_b64 or matched_visitor.get('photo_b64', ''), face_b64, 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
+            self.active_camera_sessions[(visitor_id, cam_id)] = {
+                'sighting_id': None, 'start_epoch': now_epoch, 'start_iso': now_iso,
+                'last_seen_epoch': now_epoch, 'last_seen_iso': now_iso, 'dwell_mins': 1, 'last_db_update': now_epoch
+            }
+        else:
+            matched_visitor['last_camera'] = cam_id
+            matched_visitor['last_seen'] = now_iso
+            matched_visitor['last_seen_epoch'] = now_epoch
+            session_key = (visitor_id, cam_id)
+            session = self.active_camera_sessions.get(session_key)
+            is_within_5_mins = (session is not None and (now_epoch - session.get('last_seen_epoch', 0)) <= 300.0)
+            sighting_conf = float(max_vis_sim) if max_vis_sim > 0 else det_score
+            if is_within_5_mins:
+                session['last_seen_epoch'] = now_epoch
+                session['last_seen_iso'] = now_iso
+                dwell = max(1, int((now_epoch - session['start_epoch']) / 60))
+                session['dwell_mins'] = dwell
+                if (now_epoch - session.get('last_db_update', 0)) >= 10.0 and session.get('start_iso'):
+                    session['last_db_update'] = now_epoch
+                    self.async_db_execute("""
+                        UPDATE visitor_sightings SET last_seen = ?, dwell_mins = ?, confidence = MAX(confidence, ?)
+                        WHERE visitor_id = ? AND camera_id = ? AND timestamp = ?
+                    """, (now_iso, dwell, sighting_conf, visitor_id, cam_id, session['start_iso']))
+            else:
+                for k in list(self.active_camera_sessions.keys()):
+                    if k[0] == visitor_id:
+                        del self.active_camera_sessions[k]
+                self._append_daily_sighting_cache(visitor_id, cam_id, now_iso)
+                self.async_db_execute("""
+                    INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
+                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                """, (visitor_id, cam_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, photo_b64 or matched_visitor.get('photo_b64', ''), face_b64, 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
+                self.active_camera_sessions[session_key] = {
+                    'sighting_id': None, 'start_epoch': now_epoch, 'start_iso': now_iso,
+                    'last_seen_epoch': now_epoch, 'last_seen_iso': now_iso, 'dwell_mins': 1, 'last_db_update': now_epoch
+                }
+
+        self.record_attendance_event(visitor_id, cam_id, cam_role, now_iso)
+
+        if visitor_id in self.locked_genders or matched_visitor.get('gender_locked'):
+            gender = matched_visitor.get('gender', 'male')
+        else:
+            if visitor_id not in self.gender_votes:
+                self.gender_votes[visitor_id] = collections.deque([(matched_visitor.get('gender', instant_gender or 'male'), 0.85)], maxlen=30)
+            if instant_gender is not None and gender_conf >= 0.50:
+                self.gender_votes[visitor_id].append((instant_gender, gender_conf))
+            male_score = sum(c for g, c in self.gender_votes[visitor_id] if g == 'male')
+            female_score = sum(c for g, c in self.gender_votes[visitor_id] if g == 'female')
+            consensus_gender = 'female' if female_score >= male_score else 'male'
+            if consensus_gender != matched_visitor.get('gender') and not matched_visitor.get('gender_locked'):
+                matched_visitor['gender'] = consensus_gender
+                self.async_db_execute('UPDATE unique_visitors SET gender = ?, age = ?, last_seen = ? WHERE id = ?', (consensus_gender, age, now_iso, visitor_id))
+            total_votes = len(self.gender_votes[visitor_id])
+            total_score = male_score + female_score
+            if total_votes >= 25 and total_score > 0 and not matched_visitor.get('gender_locked'):
+                if max(male_score, female_score) / total_score >= 0.80:
+                    self.locked_genders.add(visitor_id)
+                    matched_visitor['gender_locked'] = True
+                    self.async_db_execute('UPDATE unique_visitors SET gender = ?, gender_locked = 1, last_seen = ? WHERE id = ?', (consensus_gender, now_iso, visitor_id))
+            gender = matched_visitor.get('gender', 'male')
+
+        if not is_exit_camera and emb is not None and quality_score >= 32.0 and det_score >= 0.78:
+            crops = matched_visitor.get('crops', [])
+            if not isinstance(crops, list):
+                crops = [crops] if crops else []
+            vis_embs = [ve for ve in matched_visitor.get('embeddings', [matched_visitor.get('embedding')]) if ve is not None]
+            anchor_emb = vis_embs[0] if vis_embs else matched_visitor.get('embedding')
+            if anchor_emb is not None and cosine_sim(emb, anchor_emb) >= 0.65:
+                if (now_epoch - matched_visitor.get('last_crop_epoch', 0)) >= 20.0 and len(crops) < 8 and face_b64 and face_b64 not in crops:
+                    crops.append(face_b64)
+                    matched_visitor['crops'] = crops[:8]
+                    matched_visitor['last_crop_epoch'] = now_epoch
+                    if len(vis_embs) < 5:
+                        matched_visitor['embeddings'].append(emb)
+                        self.add_to_gallery(matched_visitor, emb)
+                    self.async_db_execute('UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ?', (json.dumps(crops[:8]), now_iso, visitor_id))
+
+        self._promote_to_daily_hot(
+            matched_visitor,
+            live_emb=(emb if (emb is not None and quality_score >= 32.0 and det_score >= 0.78) else None)
+        )
+
+        is_blacklisted = bool(matched_blacklist is not None or visitor_id in self.blacklisted_visitor_ids or matched_visitor.get('is_blacklisted'))
+        threat_name = (matched_blacklist.get('name') if matched_blacklist else None) or matched_visitor.get('name') or visitor_id if is_blacklisted else None
+        threat_reason = (matched_blacklist.get('reason') if matched_blacklist else None) or matched_visitor.get('blacklist_reason') or "Security Watchlist" if is_blacklisted else None
+        threat_id = (matched_blacklist.get('id') if matched_blacklist else None) or visitor_id if is_blacklisted else None
+        if is_blacklisted:
+            target_key = (threat_id or visitor_id).strip().lower()
+            hist_key = (target_key, cam_id)
+            if (now_epoch - self.blacklist_sighting_history.get(hist_key, 0)) > 20.0:
+                self.blacklist_sighting_history[hist_key] = now_epoch
+                bl_photo = photo_b64 or matched_visitor.get('photo_b64')
+                alert_payload = {
+                    'id': f"ALT-{uuid.uuid4().hex[:8].upper()}",
+                    'watchlist_id': threat_id or visitor_id,
+                    'person_name': threat_name or visitor_id,
+                    'reason': threat_reason,
+                    'camera_id': cam_id,
+                    'camera_name': cam_name,
+                    'confidence': det_score,
+                    'photo_b64': bl_photo,
+                    'timestamp': get_ist_str("%I:%M:%S %p IST")
+                }
+                self._broadcast_alert(alert_payload)
+                self.async_db_execute("""
+                    INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+                """, (alert_payload['id'], alert_payload['watchlist_id'], alert_payload['person_name'], alert_payload['reason'], cam_id, cam_name, det_score, bl_photo, now_iso))
+
+        is_zone_intrusion = False
+        restr_cams = matched_visitor.get('restricted_cameras') or []
+        if isinstance(restr_cams, str):
+            try: restr_cams = json.loads(restr_cams)
+            except Exception: restr_cams = []
+        if any(isinstance(c, str) and c.lower() in (cam_id.lower(), cam_name.lower()) for c in restr_cams) or (cam_id in restr_cams) or (cam_name in restr_cams):
+            is_zone_intrusion = True
+            int_key = (visitor_id, cam_id)
+            if (now_epoch - self.last_zone_intrusion_time.get(int_key, 0)) > 120.0:
+                self.last_zone_intrusion_time[int_key] = now_epoch
+                self.log_zone_intrusion(
+                    intrusion_id=f"ZON-{uuid.uuid4().hex[:8].upper()}",
+                    employee_id=visitor_id,
+                    employee_name=matched_visitor.get('name') or visitor_id,
+                    department=matched_visitor.get('department') or 'General Staff',
+                    camera_id=cam_id, camera_name=cam_name, timestamp=now_iso,
+                    date=get_ist_date_str(), photo_b64=photo_b64 or matched_visitor.get('photo_b64')
+                )
+
+        if track_ref is not None:
+            track_ref['visitor_id'] = visitor_id
+            track_ref['matched_ever'] = True
+            track_ref['is_blacklisted'] = is_blacklisted
+            track_ref['threat_name'] = threat_name
+            track_ref['reason'] = threat_reason
+            track_ref['is_transit'] = is_transit
+            track_ref['prev_camera_name'] = prev_cam_name
+            track_ref['gender'] = gender
+            track_ref['age'] = age or 28
+            track_ref['is_zone_intrusion'] = is_zone_intrusion
+
+    def _recognition_worker_loop(self):
+        """Micro-batched background ONNX + Two-Tier Search worker fed by all camera track captures."""
+        while self.running:
+            try:
+                first_job = self.capture_queue.get(timeout=0.06)
+                if first_job is None:
+                    continue
+                jobs = [first_job]
+                while len(jobs) < 8:
+                    try:
+                        nxt = self.capture_queue.get_nowait()
+                        if nxt is not None:
+                            jobs.append(nxt)
+                    except queue.Empty:
+                        break
+
+                # Filter out redundant final jobs for tracks already matched earlier
+                active_jobs = []
+                flat_snaps = []
+                job_snap_slices = []
+                for job in jobs:
+                    tref = job.get('track_ref')
+                    if tref is not None and tref.get('matched_ever'):
+                        continue
+                    snaps = job.get('snapshots') or []
+                    if not snaps:
+                        continue
+                    start_i = len(flat_snaps)
+                    flat_snaps.extend(snaps)
+                    active_jobs.append(job)
+                    job_snap_slices.append((start_i, len(flat_snaps)))
+
+                if not active_jobs:
+                    continue
+
+                # Batched ONNX ArcFace + GenderAge extraction across all queued snapshots
+                embs = self._extract_embeddings_from_snapshots_batch(flat_snaps)
+                genders = self._estimate_gender_from_snapshots_batch(flat_snaps, active_jobs[0]['camera_id'])
+
+                for job, (s_idx, e_idx) in zip(active_jobs, job_snap_slices):
+                    tref = job.get('track_ref')
+                    if tref is not None and tref.get('matched_ever'):
+                        continue
+                    cam_org = job.get('org_id')
+                    is_exit_camera = job.get('is_exit_camera', False)
+
+                    best_match = None
+                    best_sim = 0.0
+                    best_snap = None
+                    best_emb = None
+                    best_gender = ('male', 0.0, 28)
+                    best_bl = None
+                    best_bl_sim = 0.0
+                    runner_up_vis = None
+                    runner_up_sim = 0.0
+
+                    for k_i in range(s_idx, e_idx):
+                        snap = flat_snaps[k_i]
+                        emb = embs[k_i]
+                        if emb is None:
+                            continue
+                        ig, gc, age_v = genders[k_i]
+                        m_bl, m_bl_sim = self.search_watchlist(emb, threshold=0.58)
+                        mv, sim = self.search_gallery(
+                            emb, threshold=0.55, recent_threshold=0.50,
+                            query_gender=ig, gender_conf=gc, is_exit=is_exit_camera, org_id=cam_org
+                        )
+
+                        # Secondary verification against anchor embeddings + clarity guard for 0.42-0.449
+                        if mv is not None:
+                            vis_embs = [ve for ve in mv.get('embeddings', [mv.get('embedding')]) if ve is not None]
+                            if vis_embs:
+                                max_indiv = max(cosine_sim(emb, ve) for ve in vis_embs)
+                                min_crop_sim = 0.42 if mv.get('is_enrolled') else (0.52 if is_exit_camera else 0.50)
+                                if max_indiv < min_crop_sim:
+                                    mv, sim = None, 0.0
+                                elif mv.get('is_enrolled') and max_indiv < 0.45:
+                                    if snap.get('det_score', 0) < 0.60 or snap.get('quality_score', 0) < 22.0:
+                                        mv, sim = None, 0.0
+
+                        # Exit non-enrolled guard: require active today & >=2 snapshots or high sim
+                        if is_exit_camera and mv is not None and not mv.get('is_enrolled'):
+                            is_act = (str(mv.get('today_status', '')).lower() in ('in_hospital', 'in hospital') or bool(mv.get('today_check_in')))
+                            if not is_act or (len(job['snapshots']) < 2 and sim < 0.58):
+                                mv, sim = None, 0.0
+
+                        if mv is not None and (best_match is None or sim > best_sim):
+                            best_match = mv
+                            best_sim = sim
+                            best_snap = snap
+                            best_emb = emb
+                            best_gender = (ig, gc, age_v)
+                            best_bl = m_bl if m_bl_sim >= 0.58 else None
+                            best_bl_sim = m_bl_sim
+                        elif mv is None and sim >= 0.0:
+                            # Find closest runner-up across org slice once if needed on final miss
+                            pass
+
+                    if best_match is not None:
+                        self._resolve_matched_capture(
+                            job, best_snap, best_match, best_sim, best_bl, best_emb,
+                            best_gender[0], best_gender[1], best_gender[2]
+                        )
+                    elif job.get('is_final') and (tref is None or not tref.get('unmatched_logged')):
+                        # Pick highest-ranked snapshot in track, find runner-up similarity, and archive to unmatched_captures
+                        top_snap = flat_snaps[s_idx]
+                        top_emb = embs[s_idx]
+                        ig, gc, age_v = genders[s_idx]
+                        for k_i in range(s_idx, e_idx):
+                            if flat_snaps[k_i].get('snap_rank', 0) >= top_snap.get('snap_rank', 0) and embs[k_i] is not None:
+                                top_snap = flat_snaps[k_i]
+                                top_emb = embs[k_i]
+                                ig, gc, age_v = genders[k_i]
+                        if top_emb is not None:
+                            with self.matrix_lock:
+                                mat, idx_l = self._get_org_gallery_slice(cam_org)
+                                if mat is not None and len(idx_l) > 0 and len(top_emb) == mat.shape[1]:
+                                    sims_all = np.dot(mat, top_emb)
+                                    runner_up_vis, runner_up_sim = self._find_best_runner_up(sims_all, idx_l, org_id=cam_org)
+                        if tref is not None:
+                            tref['unmatched_logged'] = True
+                            if tref.get('visitor_id') is None:
+                                tref['visitor_id'] = 'UNTRACKED_EXIT' if is_exit_camera else 'UNREGISTERED'
+                        self._record_unmatched_capture(job, top_snap, top_emb, ig, age_v, runner_up_vis, runner_up_sim)
+            except queue.Empty:
+                continue
+            except Exception as _rec_err:
+                print("[RECOGNITION WORKER RECOVERED]:", _rec_err)
+                time.sleep(0.05)
+
+    def get_unmatched_captures(self, org_id: str = None, camera_id: str = None, limit: int = 50) -> dict:
+        """Fetch recent captured inbound/outbound faces that did not match an enrolled profile."""
+        org_filter = None if (not org_id or org_id == 'all') else self._canon_org(org_id)
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=10.0)
+            cur = conn.cursor()
+            sql = """
+                SELECT id, camera_id, camera_name, camera_role, org_id, timestamp,
+                       face_b64, photo_b64, det_score, quality_score, best_sim,
+                       nearest_visitor_id, nearest_visitor_name, gender, age, status
+                FROM unmatched_captures
+                WHERE 1=1
+            """
+            params = []
+            if org_filter:
+                sql += " AND LOWER(COALESCE(org_id, 'medanta')) = ?"
+                params.append(org_filter)
+            if camera_id:
+                sql += " AND camera_id = ?"
+                params.append(camera_id)
+            sql += " ORDER BY timestamp DESC LIMIT ?"
+            params.append(max(1, min(int(limit or 50), 200)))
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            total = cur.execute(
+                "SELECT COUNT(*) FROM unmatched_captures" + (" WHERE LOWER(COALESCE(org_id, 'medanta')) = ?" if org_filter else ""),
+                ([org_filter] if org_filter else [])
+            ).fetchone()[0]
+            conn.close()
+            captures = [{
+                'id': r[0], 'camera_id': r[1], 'camera_name': r[2], 'camera_role': r[3],
+                'org_id': r[4], 'timestamp': r[5], 'face_b64': r[6], 'photo_b64': r[7],
+                'det_score': round(float(r[8] or 0), 3),
+                'quality_score': round(float(r[9] or 0), 1),
+                'best_sim': round(float(r[10] or 0), 3),
+                'nearest_visitor_id': r[11], 'nearest_visitor_name': r[12],
+                'gender': r[13], 'age': r[14], 'status': r[15]
+            } for r in rows]
+            return {'total': total, 'captures': captures}
+        except Exception as e:
+            return {'total': 0, 'captures': [], 'error': str(e)}
 
     def _estimate_gender_and_age(self, frame: np.ndarray, face: np.ndarray, face_crop: np.ndarray, camera_id: str, body_crop: np.ndarray = None):
         if self.gender_sess is not None or self.gender_net is not None:
@@ -8681,6 +8706,13 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             active_org = tracker.get_active_org()
             return self.send_json(200, {'orgs': orgs, 'active_org_id': active_org})
 
+        if path == '/api/unmatched-captures':
+            params = urllib.parse.parse_qs(parsed.query)
+            org_id = params.get('org_id', [tracker.get_active_org()])[0]
+            cam_id = params.get('camera_id', [None])[0]
+            limit = int(params.get('limit', [50])[0]) if params.get('limit') else 50
+            return self.send_json(200, tracker.get_unmatched_captures(org_id=org_id, camera_id=cam_id, limit=limit))
+
         if path == '/api/cameras':
             params = urllib.parse.parse_qs(parsed.query)
             org_id = params.get('org_id', [tracker.get_active_org()])[0]
@@ -9286,6 +9318,10 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
         if path == '/api/maintenance/prune-exit-data':
             count = tracker.prune_unwanted_exit_records()
             return self.send_json(200, {'success': True, 'pruned_visitors': count})
+
+        if path == '/api/unmatched-captures/clear':
+            tracker.async_db_execute("DELETE FROM unmatched_captures", ())
+            return self.send_json(200, {'success': True})
 
         if path == '/api/maintenance/clean-invalid-faces':
             limit = int(body.get('limit', 50))
