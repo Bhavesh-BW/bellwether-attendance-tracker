@@ -441,6 +441,7 @@ def init_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_vs_visitor_id ON visitor_sightings (visitor_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_vs_camera_id ON visitor_sightings (camera_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_vs_timestamp ON visitor_sightings (timestamp)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_vs_vis_cam_ts ON visitor_sightings (visitor_id, camera_id, timestamp)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_uv_last_seen ON unique_visitors (last_seen DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_uv_is_blacklisted ON unique_visitors (is_blacklisted)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_bl_active ON blacklist_watchlist (active)")
@@ -1211,10 +1212,89 @@ class CameraStreamPipeline:
                 'get_photo_b64': get_photo_b64,
             })
 
-        # Pass 2: Batched ArcFace + Gender/Age ONNX + Single BLAS Gallery Search for all K new faces at once
+        # Pass 2: Batched ArcFace + Gender/Age ONNX + Two-Tier Hot->Full Gallery Search
         batch_embs = self.engine._extract_embeddings_batch(frame, [c['face'] for c in pending_candidates]) if pending_candidates else []
         batch_genders = self.engine._estimate_gender_and_age_batch(frame, pending_candidates, self.camera_id) if pending_candidates else []
-        batch_sims = self.engine.compute_gallery_sims_batch(batch_embs, org_id=cam_org) if pending_candidates else []
+        is_exit_camera = (getattr(self, 'role', None) == 'exit') if getattr(self, 'role', None) else ('exit' in self.camera_id.lower() or 'exit' in self.name.lower())
+
+        # Pre-resolve Priority A/B & watchlist, then check 1-day hot matrix before falling back to full 16k gallery
+        pre_resolved = []
+        unresolved_indices = []
+        for idx_c, cand in enumerate(pending_candidates):
+            emb = batch_embs[idx_c]
+            cx, cy = cand['cx'], cand['cy']
+            best_track_id = cand['best_track_id']
+            mv = None
+
+            if best_track_id is None and getattr(self, 'recently_closed_tracks', None):
+                for trk in self.recently_closed_tracks:
+                    if (now_epoch - trk.get('last_seen_epoch', 0)) <= 1.5:
+                        tcx = trk['bbox'][0] + trk['bbox'][2] / 2.0
+                        tcy = trk['bbox'][1] + trk['bbox'][3] / 2.0
+                        if math.hypot(cx - tcx, cy - tcy) < (60.0 * res_scale):
+                            tid_vis = trk.get('visitor_id')
+                            if tid_vis and tid_vis in self.engine.unique_cache_by_id:
+                                trk_vis = self.engine.unique_cache_by_id[tid_vis]
+                                if self.engine.is_org_match(cam_org, trk_vis.get('org_id')):
+                                    vis_embs = [ve for ve in trk_vis.get('embeddings', [trk_vis.get('embedding')]) if ve is not None]
+                                    if vis_embs and max(cosine_sim(emb, ve) for ve in vis_embs) >= 0.45:
+                                        mv = trk_vis
+                                        break
+
+            m_bl, m_bl_sim = self.engine.search_watchlist(emb, threshold=0.50)
+
+            if mv is None and best_track_id is not None:
+                tid_vis_id = self.active_tracks[best_track_id].get('visitor_id')
+                if tid_vis_id and tid_vis_id in self.engine.unique_cache_by_id:
+                    cand_vis = self.engine.unique_cache_by_id[tid_vis_id]
+                    if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
+                        mv = cand_vis
+
+            bl_confirmed = False
+            if m_bl is not None:
+                if mv is not None and not mv.get('is_blacklisted'):
+                    bl_confirmed = (m_bl_sim >= 0.62)
+                elif m_bl_sim >= 0.58:
+                    bl_confirmed = True
+                elif m_bl_sim >= 0.50 and best_track_id is not None:
+                    if (self.active_tracks[best_track_id].get('bl_consecutive_hits', 0) + 1) >= 3:
+                        bl_confirmed = True
+            if not bl_confirmed:
+                m_bl = None
+
+            if mv is None and m_bl is not None:
+                alias = m_bl.get('alias')
+                if alias and alias in self.engine.unique_cache_by_id:
+                    cand_vis = self.engine.unique_cache_by_id[alias]
+                    if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
+                        mv = cand_vis
+
+            pre_resolved.append((mv, m_bl, m_bl_sim))
+            if mv is None:
+                unresolved_indices.append(idx_c)
+
+        hot_hits = {}
+        miss_indices = []
+        if unresolved_indices:
+            hot_sims_list, hot_idx = self.engine.compute_hot_sims_batch([batch_embs[i] for i in unresolved_indices], org_id=cam_org)
+            for j_hot, orig_i in enumerate(unresolved_indices):
+                hs_vec = hot_sims_list[j_hot] if j_hot < len(hot_sims_list) else None
+                ig, gc, _ = batch_genders[orig_i]
+                hv, hsim = self.engine._match_from_sims(
+                    hs_vec, hot_idx,
+                    threshold=0.55, recent_threshold=0.50,
+                    query_gender=ig, gender_conf=gc,
+                    is_exit=is_exit_camera, org_id=cam_org
+                ) if hs_vec is not None else (None, 0.0)
+                if self.engine._is_hot_confident_match(hv, hsim, threshold=0.55):
+                    hot_hits[orig_i] = (hv, hsim)
+                else:
+                    miss_indices.append(orig_i)
+
+        full_sims_map = {}
+        if miss_indices:
+            miss_sims = self.engine.compute_gallery_sims_batch([batch_embs[i] for i in miss_indices], org_id=cam_org)
+            full_sims_map = {orig_i: miss_sims[j_m] for j_m, orig_i in enumerate(miss_indices)}
 
         for idx_c, cand in enumerate(pending_candidates):
             face = cand['face']
@@ -1230,86 +1310,32 @@ class CameraStreamPipeline:
 
             emb = batch_embs[idx_c]
             instant_gender, gender_conf, age = batch_genders[idx_c]
-            pre_sims = batch_sims[idx_c]
 
             face_b64 = ""
             body_b64 = ""
             photo_b64 = ""
 
-            matched_visitor = None
+            matched_visitor, matched_blacklist, max_bl_sim = pre_resolved[idx_c]
+            max_vis_sim = 0.0
             is_transit = False
             prev_cam_name = None
 
-            # Check recently closed tracks within 1.5 seconds
-            if best_track_id is None and getattr(self, 'recently_closed_tracks', None):
-                for trk in self.recently_closed_tracks:
-                    if (now_epoch - trk.get('last_seen_epoch', 0)) <= 1.5:
-                        tcx = trk['bbox'][0] + trk['bbox'][2] / 2.0
-                        tcy = trk['bbox'][1] + trk['bbox'][3] / 2.0
-                        if math.hypot(cx - tcx, cy - tcy) < (60.0 * res_scale):
-                            tid_vis = trk.get('visitor_id')
-                            if tid_vis and tid_vis in self.engine.unique_cache_by_id:
-                                trk_vis = self.engine.unique_cache_by_id[tid_vis]
-                                if self.engine.is_org_match(cam_org, trk_vis.get('org_id')):
-                                    vis_embs = trk_vis.get('embeddings', [trk_vis.get('embedding')])
-                                    vis_embs = [ve for ve in vis_embs if ve is not None]
-                                    if vis_embs and max(cosine_sim(emb, ve) for ve in vis_embs) >= 0.45:
-                                        matched_visitor = trk_vis
-                                        break
-
-            # 1. Watchlist Screening via Vector Matrix with High-Confidence Filter
-            matched_blacklist, max_bl_sim = self.engine.search_watchlist(emb, threshold=0.50)
-
-            # 2. Match Visitor Profile
-            # Priority A: Spatial track continuity (O(1)) - maintain single person identity along track
-            if matched_visitor is None and best_track_id is not None:
-                tid_vis_id = self.active_tracks[best_track_id].get('visitor_id')
-                if tid_vis_id and tid_vis_id in self.engine.unique_cache_by_id:
-                    cand_vis = self.engine.unique_cache_by_id[tid_vis_id]
-                    if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
-                        matched_visitor = cand_vis
-
-            # Watchlist Confirmation Logic (Prevents innocent followers from flickering red)
-            bl_confirmed = False
-            if matched_blacklist is not None:
-                is_known_non_bl = (matched_visitor is not None and not matched_visitor.get('is_blacklisted'))
-                if is_known_non_bl:
-                    # Established non-blacklisted visitor: require high bar (0.62+) to avoid false positive
-                    if max_bl_sim >= 0.62:
-                        bl_confirmed = True
-                else:
-                    if max_bl_sim >= 0.58:
-                        bl_confirmed = True
-                    elif max_bl_sim >= 0.50:
-                        prev_bl_hits = self.active_tracks[best_track_id].get('bl_consecutive_hits', 0) if best_track_id is not None else 0
-                        if (prev_bl_hits + 1) >= 3:
-                            bl_confirmed = True
-
-            if not bl_confirmed:
-                matched_blacklist = None
-
-            # Priority B: Watchlist alias binding (O(1))
-            if matched_visitor is None and matched_blacklist is not None:
-                alias = matched_blacklist.get('alias')
-                if alias and alias in self.engine.unique_cache_by_id:
-                    cand_vis = self.engine.unique_cache_by_id[alias]
-                    if self.engine.is_org_match(cam_org, cand_vis.get('org_id')):
-                        matched_visitor = cand_vis
-
-            is_exit_camera = (getattr(self, 'role', None) == 'exit') if getattr(self, 'role', None) else ('exit' in self.camera_id.lower() or 'exit' in self.name.lower())
-
-            # Priority C: Vector Matrix Search (<0.3ms across thousands of faces)
+            # Priority C: Two-Tier Gallery Search (Hot 1-Day Cache -> Full Org Gallery Fallback)
             if matched_visitor is None:
-                matched_visitor, max_vis_sim = self.engine.search_gallery(
-                    emb,
-                    threshold=0.55 if is_exit_camera else 0.55,
-                    recent_threshold=0.50 if is_exit_camera else 0.50,
-                    query_gender=instant_gender,
-                    gender_conf=gender_conf,
-                    is_exit=is_exit_camera,
-                    org_id=cam_org,
-                    precomputed_sims=pre_sims
-                )
+                if idx_c in hot_hits:
+                    matched_visitor, max_vis_sim = hot_hits[idx_c]
+                else:
+                    matched_visitor, max_vis_sim = self.engine.search_gallery(
+                        emb,
+                        threshold=0.55,
+                        recent_threshold=0.50,
+                        query_gender=instant_gender,
+                        gender_conf=gender_conf,
+                        is_exit=is_exit_camera,
+                        org_id=cam_org,
+                        precomputed_sims=full_sims_map.get(idx_c),
+                        use_hot_cache=False
+                    )
                 # Secondary verification: confirm match against stored embeddings of this visitor
                 if matched_visitor is not None:
                     vis_embs = matched_visitor.get('embeddings', [matched_visitor.get('embedding')])
@@ -1438,10 +1464,12 @@ class CameraStreamPipeline:
                         'blacklist_reason': None,
                         'org_id': active_org
                     }
+                    self.engine._append_daily_sighting_cache(visitor_id, self.camera_id, now_iso)
                     self.engine.record_attendance_event(visitor_id, self.camera_id, getattr(self, 'role', 'entry'), now_iso)
                     self.engine.unique_cache.append(matched_visitor)
                     self.engine.unique_cache_by_id[visitor_id] = matched_visitor
                     self.engine.add_to_gallery(matched_visitor, emb)
+                    self.engine._promote_to_daily_hot(matched_visitor, live_emb=emb, rebuild=True)
                     self.engine.sighting_cooldowns[(visitor_id, self.camera_id)] = now_epoch
                     if gender_locked_flag:
                         self.engine.locked_genders.add(visitor_id)
@@ -1541,23 +1569,16 @@ class CameraStreamPipeline:
                             if k[0] == visitor_id:
                                 del self.engine.active_camera_sessions[k]
 
-                        # Insert new sighting waypoint at the new camera
+                        # Insert new sighting waypoint at the new camera asynchronously (zero camera-thread SQLite lock)
                         sighting_conf = float(max_vis_sim) if (matched_visitor and max_vis_sim > 0) else float(det_score)
-                        try:
-                            conn_s = sqlite3.connect(DB_PATH, timeout=5.0)
-                            cur_s = conn_s.cursor()
-                            cur_s.execute("""
-                                INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
-                                VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-                            """, (visitor_id, self.camera_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, get_photo_b64() or matched_visitor.get('photo_b64', ''), get_face_b64(), 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
-                            new_s_id = cur_s.lastrowid
-                            conn_s.commit()
-                            conn_s.close()
-                        except Exception:
-                            new_s_id = None
+                        self.engine._append_daily_sighting_cache(visitor_id, self.camera_id, now_iso)
+                        self.engine.async_db_execute("""
+                            INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
+                            VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                        """, (visitor_id, self.camera_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, get_photo_b64() or matched_visitor.get('photo_b64', ''), get_face_b64(), 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
 
                         self.engine.active_camera_sessions[(visitor_id, self.camera_id)] = {
-                            'sighting_id': new_s_id,
+                            'sighting_id': None,
                             'start_epoch': now_epoch,
                             'start_iso': now_iso,
                             'last_seen_epoch': now_epoch,
@@ -1594,27 +1615,26 @@ class CameraStreamPipeline:
                                     SET last_seen = ?, dwell_mins = ?, confidence = MAX(confidence, ?)
                                     WHERE id = ?
                                 """, (now_iso, dwell, sighting_conf, sig_id))
+                            elif session.get('start_iso'):
+                                self.engine.async_db_execute("""
+                                    UPDATE visitor_sightings
+                                    SET last_seen = ?, dwell_mins = ?, confidence = MAX(confidence, ?)
+                                    WHERE visitor_id = ? AND camera_id = ? AND timestamp = ?
+                                """, (now_iso, dwell, sighting_conf, visitor_id, self.camera_id, session['start_iso']))
                     else:
-                        # RETURN AFTER > 5 MINS ABSENCE: Seal old and start new waypoint
+                        # RETURN AFTER > 5 MINS ABSENCE: Seal old and start new waypoint asynchronously
                         for k in list(self.engine.active_camera_sessions.keys()):
                             if k[0] == visitor_id:
                                 del self.engine.active_camera_sessions[k]
 
-                        try:
-                            conn_s = sqlite3.connect(DB_PATH, timeout=5.0)
-                            cur_s = conn_s.cursor()
-                            cur_s.execute("""
-                                INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
-                                VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-                            """, (visitor_id, self.camera_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, get_photo_b64() or matched_visitor.get('photo_b64', ''), get_face_b64(), 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
-                            new_s_id = cur_s.lastrowid
-                            conn_s.commit()
-                            conn_s.close()
-                        except Exception:
-                            new_s_id = None
+                        self.engine._append_daily_sighting_cache(visitor_id, self.camera_id, now_iso)
+                        self.engine.async_db_execute("""
+                            INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, last_seen, dwell_mins, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
+                            VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                        """, (visitor_id, self.camera_id, now_iso, now_iso, matched_visitor['gender'], sighting_conf, get_photo_b64() or matched_visitor.get('photo_b64', ''), get_face_b64(), 1 if matched_visitor.get('is_blacklisted') else 0, cam_org))
 
                         self.engine.active_camera_sessions[session_key] = {
-                            'sighting_id': new_s_id,
+                            'sighting_id': None,
                             'start_epoch': now_epoch,
                             'start_iso': now_iso,
                             'last_seen_epoch': now_epoch,
@@ -1702,6 +1722,10 @@ class CameraStreamPipeline:
 
                 matched_visitor['last_seen'] = now_iso
                 matched_visitor['last_seen_epoch'] = now_epoch
+                self.engine._promote_to_daily_hot(
+                    matched_visitor,
+                    live_emb=(emb if (is_sharp and quality_score >= 32.0 and det_score >= 0.78) else None)
+                )
 
             # Final Blacklist Evaluation
             is_blacklisted = False
@@ -2171,6 +2195,11 @@ class FaceTrackerEngine:
         self.last_zone_intrusion_time = {}
         self.active_camera_sessions = {}
         self.recent_auto_enrolled = collections.deque(maxlen=30)
+
+        # 1-Day Daily Active Cache & Hot Vector Matrix (auto-resets daily at midnight IST)
+        self.daily_cache_date = get_ist_date_str()
+        self.daily_active_cache = {}
+        self.daily_hot_by_org = {}
 
         # Vectorized acceleration matrices
         self.gallery_matrix = None
@@ -3042,26 +3071,86 @@ class FaceTrackerEngine:
                 self.unique_cache.append(vis_obj)
                 self.unique_cache_by_id[vis_id] = vis_obj
 
-        # Seed today's active check-in attendance records into memory cache
+        # Seed today's active check-in attendance records & 1-day hot cache into memory
         try:
             today_date = get_ist_date_str()
+            with self.matrix_lock:
+                self.daily_cache_date = today_date
+                self.daily_active_cache = {}
+                self.daily_hot_by_org = {}
+
             cur.execute('''
-                SELECT employee_id, check_in_time, check_out_time, status, is_checkout_verified
+                SELECT employee_id, check_in_time, check_out_time, status, is_checkout_verified,
+                       sightings_count, cameras_visited, duration_minutes,
+                       COALESCE(is_early_checkin, 0), COALESCE(is_late_exit, 0)
                 FROM daily_attendance
                 WHERE date = ?
             ''', (today_date,))
             att_count = 0
-            for emp_id, cin, cout, st, is_chk in cur.fetchall():
+            for emp_id, cin, cout, st, is_chk, scnt, cams_v, dur_m, is_early, is_late in cur.fetchall():
+                cams_set = set(c for c in str(cams_v or '').split(',') if c)
+                entry = {
+                    'has_db_row': True,
+                    'check_in_time': cin,
+                    'check_out_time': cout,
+                    'status': st or ('checked_out' if cout else 'in_hospital'),
+                    'is_checkout_verified': bool(is_chk),
+                    'duration_minutes': int(dur_m or 0),
+                    'cameras_visited': cams_set,
+                    'sightings_count': int(scnt or 1),
+                    'sightings': [],
+                    'early_alert_sent': bool(is_early),
+                    'late_alert_sent': bool(is_late),
+                    'last_seen_epoch': 0.0,
+                }
+                self.daily_active_cache[(emp_id, today_date)] = entry
                 v = self.unique_cache_by_id.get(emp_id)
                 if v:
                     v['today_date'] = today_date
                     v['today_check_in'] = cin
                     v['today_check_out'] = cout
-                    v['today_status'] = st or ('checked_out' if cout else 'in_hospital')
+                    v['today_status'] = entry['status']
                     v['last_in_time'] = cin
                     v['is_checkout_verified'] = bool(is_chk)
+                    self._promote_to_daily_hot(v, rebuild=False, date_str=today_date)
                     att_count += 1
-            print(f"[ATTENDANCE CACHE READY] Restored {att_count} active attendance check-ins for {today_date}!")
+
+            # Seed today's sightings into daily_active_cache & hot vector matrix
+            sighting_warm_count = 0
+            cur.execute('''
+                SELECT visitor_id, camera_id, timestamp
+                FROM visitor_sightings
+                WHERE timestamp >= ? AND timestamp < ?
+                ORDER BY timestamp ASC
+            ''', (today_date, f"{today_date}\uffff"))
+            for s_vid, s_cam, s_ts in cur.fetchall():
+                key = (s_vid, today_date)
+                d_entry = self.daily_active_cache.get(key)
+                if d_entry is None:
+                    d_entry = {
+                        'has_db_row': False,
+                        'check_in_time': None,
+                        'check_out_time': None,
+                        'status': 'in_hospital',
+                        'is_checkout_verified': False,
+                        'duration_minutes': 0,
+                        'cameras_visited': set(),
+                        'sightings_count': 0,
+                        'sightings': [],
+                        'early_alert_sent': False,
+                        'late_alert_sent': False,
+                        'last_seen_epoch': 0.0,
+                    }
+                    self.daily_active_cache[key] = d_entry
+                d_entry['sightings'].append((s_cam, s_ts))
+                if s_cam:
+                    d_entry['cameras_visited'].add(s_cam)
+                v = self.unique_cache_by_id.get(s_vid)
+                if v:
+                    self._promote_to_daily_hot(v, rebuild=False, date_str=today_date)
+                    sighting_warm_count += 1
+
+            print(f"[ATTENDANCE CACHE READY] Restored {att_count} active check-ins & {len(self.daily_active_cache)} daily active profiles ({sighting_warm_count} sightings) for {today_date}!")
         except Exception as e:
             print("Failed to seed today attendance cache:", e)
 
@@ -3104,8 +3193,10 @@ class FaceTrackerEngine:
 
         conn.close()
         self.rebuild_gallery_index()
+        self._rebuild_all_hot_matrices()
         self.rebuild_watchlist_index()
-        print(f"[CACHE MATRIX READY] {len(self.gallery_index)} gallery vectors, {len(self.watchlist_index)} watchlist vectors indexed!")
+        hot_vec_total = sum(len(b.get('index', [])) for b in self.daily_hot_by_org.values())
+        print(f"[CACHE MATRIX READY] {len(self.gallery_index)} gallery vectors, {hot_vec_total} 1-day hot vectors, {len(self.watchlist_index)} watchlist vectors indexed!")
 
     def _safe_db_write(self, statements: list):
         """Execute a list of (sql, params) statements safely with WAL retries."""
@@ -3209,6 +3300,174 @@ class FaceTrackerEngine:
             return 'medanta'
         return c
 
+    def _ensure_daily_cache_date(self, date_str: str = None):
+        """Reset 1-day attendance and hot-gallery caches on midnight IST rollover."""
+        target_date = date_str or get_ist_date_str()
+        with self.matrix_lock:
+            if target_date > getattr(self, 'daily_cache_date', ''):
+                self.daily_active_cache.clear()
+                self.daily_hot_by_org.clear()
+                self.active_camera_sessions.clear()
+                for vis in self.unique_cache:
+                    vis['today_date'] = target_date
+                    vis['today_check_in'] = None
+                    vis['today_check_out'] = None
+                    vis['today_status'] = 'NOT CHECKED IN'
+                    vis['is_checkout_verified'] = False
+                    vis['is_absent_from_premises'] = False
+                    vis['exit_time_iso'] = None
+                self.daily_cache_date = target_date
+                print(f"[DAILY CACHE RESET] Rolled over daily active cache & hot gallery to {target_date}")
+
+    def _build_org_hot_bucket_locked(self, bucket: dict):
+        """Compile normalized hot vectors for one org into a contiguous matrix (caller holds matrix_lock)."""
+        rows = []
+        idx = []
+        for vid, vis in bucket['visitors'].items():
+            for vec in bucket['embs'].get(vid, []):
+                rows.append(vec)
+                idx.append(vis)
+        if rows:
+            bucket['mat'] = np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.float32)
+            bucket['index'] = idx
+        else:
+            bucket['mat'] = None
+            bucket['index'] = []
+        bucket['dirty'] = False
+
+    def _rebuild_all_hot_matrices(self):
+        """Compile all pending per-org hot matrices after batch seeding."""
+        with self.matrix_lock:
+            for bucket in self.daily_hot_by_org.values():
+                if bucket.get('dirty'):
+                    self._build_org_hot_bucket_locked(bucket)
+
+    def _get_daily_hot_slice(self, org_id: str = None):
+        """Return contiguous (hot_matrix, index_list) scoped to org_id for people seen today."""
+        with self.matrix_lock:
+            self._ensure_daily_cache_date()
+            if not self.daily_hot_by_org:
+                return None, []
+            if not org_id or org_id == 'all':
+                mats = []
+                idxs = []
+                for bucket in self.daily_hot_by_org.values():
+                    if bucket.get('dirty'):
+                        self._build_org_hot_bucket_locked(bucket)
+                    if bucket['mat'] is not None and len(bucket['index']) > 0:
+                        mats.append(bucket['mat'])
+                        idxs.extend(bucket['index'])
+                if not mats:
+                    return None, []
+                return (mats[0] if len(mats) == 1 else np.ascontiguousarray(np.vstack(mats), dtype=np.float32)), idxs
+
+            ckey = self._canon_org(org_id)
+            bucket = self.daily_hot_by_org.get(ckey)
+            if bucket is None:
+                return None, []
+            if bucket.get('dirty'):
+                self._build_org_hot_bucket_locked(bucket)
+            return bucket['mat'], bucket['index']
+
+    def _promote_to_daily_hot(self, vis: dict, live_emb: np.ndarray = None, rebuild: bool = True, date_str: str = None):
+        """Promote an active visitor (and optional sharp live crop angle) into today's 1-day hot matrix."""
+        if not vis:
+            return
+        vid = vis.get('id')
+        if not vid or vid in ('UNTRACKED_EXIT', 'UNREGISTERED'):
+            return
+        expected_dim = 512 if getattr(self, 'arcface_sess', None) is not None else 128
+
+        def _norm_vec(vec):
+            if vec is None:
+                return None
+            ef = np.asarray(vec, dtype=np.float32).flatten()
+            if len(ef) != expected_dim:
+                return None
+            n = float(np.linalg.norm(ef))
+            return (ef / n) if n > 1e-6 else None
+
+        with self.matrix_lock:
+            self._ensure_daily_cache_date(date_str)
+            ckey = self._canon_org(vis.get('org_id'))
+            bucket = self.daily_hot_by_org.get(ckey)
+            if bucket is None:
+                bucket = {'visitors': {}, 'embs': {}, 'mat': None, 'index': [], 'dirty': False}
+                self.daily_hot_by_org[ckey] = bucket
+
+            is_new = vid not in bucket['visitors']
+            if is_new:
+                base_vecs = []
+                raw_embs = vis.get('embeddings') or ([vis['embedding']] if vis.get('embedding') is not None else [])
+                for e in raw_embs[:5]:
+                    nv = _norm_vec(e)
+                    if nv is not None:
+                        base_vecs.append(nv)
+                if not base_vecs and live_emb is not None:
+                    nv = _norm_vec(live_emb)
+                    if nv is not None:
+                        base_vecs.append(nv)
+                if not base_vecs:
+                    return
+                bucket['visitors'][vid] = vis
+                bucket['embs'][vid] = base_vecs
+                bucket['dirty'] = True
+
+            # Append at most 1-2 novel high-purity live angles (total cap 6 per visitor per day)
+            if live_emb is not None:
+                cur_vecs = bucket['embs'].get(vid, [])
+                if len(cur_vecs) < 6:
+                    nlive = _norm_vec(live_emb)
+                    if nlive is not None:
+                        anchor = cur_vecs[0]
+                        anchor_sim = float(np.dot(nlive, anchor))
+                        max_existing_sim = max(float(np.dot(nlive, ev)) for ev in cur_vecs)
+                        if anchor_sim >= 0.58 and max_existing_sim < 0.96:
+                            cur_vecs.append(nlive)
+                            bucket['dirty'] = True
+
+            if bucket['dirty'] and rebuild:
+                self._build_org_hot_bucket_locked(bucket)
+
+    def _get_daily_entry(self, employee_id: str, date_str: str = None, create: bool = False):
+        """Fetch (or initialize) today's in-memory attendance state entry without querying SQLite."""
+        target_date = date_str or get_ist_date_str()
+        with self.matrix_lock:
+            self._ensure_daily_cache_date(target_date)
+            key = (employee_id, target_date)
+            entry = self.daily_active_cache.get(key)
+            if entry is None and create:
+                v = self.unique_cache_by_id.get(employee_id)
+                entry = {
+                    'has_db_row': False,
+                    'check_in_time': v.get('today_check_in') if (v and v.get('today_date') == target_date) else None,
+                    'check_out_time': v.get('today_check_out') if (v and v.get('today_date') == target_date) else None,
+                    'status': (v.get('today_status') if (v and v.get('today_date') == target_date) else 'in_hospital') or 'in_hospital',
+                    'is_checkout_verified': bool(v.get('is_checkout_verified')) if v else False,
+                    'duration_minutes': 0,
+                    'cameras_visited': set(),
+                    'sightings_count': 0,
+                    'sightings': [],
+                    'early_alert_sent': False,
+                    'late_alert_sent': False,
+                    'last_seen_epoch': time.time(),
+                }
+                if target_date == self.daily_cache_date:
+                    self.daily_active_cache[key] = entry
+            return entry
+
+    def _append_daily_sighting_cache(self, employee_id: str, camera_id: str, timestamp_iso: str):
+        """Record today's sighting tuple in RAM so duty calculations avoid SQLite scans."""
+        if not employee_id or employee_id in ('UNTRACKED_EXIT', 'UNREGISTERED'):
+            return
+        date_str = timestamp_iso.split('T')[0] if 'T' in str(timestamp_iso) else get_ist_date_str()
+        entry = self._get_daily_entry(employee_id, date_str, create=True)
+        if entry is not None:
+            entry['sightings'].append((camera_id, timestamp_iso))
+            if camera_id:
+                entry['cameras_visited'].add(camera_id)
+            entry['last_seen_epoch'] = time.time()
+
     def rebuild_gallery_index(self):
         with self.matrix_lock:
             self.org_gallery_cache = {}
@@ -3260,31 +3519,45 @@ class FaceTrackerEngine:
         self.org_gallery_cache[ckey] = (sub_mat, sub_idx)
         return sub_mat, sub_idx
 
+    def _compute_sims_for_matrix(self, mat, embs: list) -> list:
+        """Vectorized batched matrix-matrix cosine dot product for any normalized gallery slice."""
+        if not embs:
+            return []
+        if mat is None or len(mat) == 0:
+            return [None] * len(embs)
+        queries = []
+        valid_i = []
+        for i, emb in enumerate(embs):
+            if emb is None:
+                continue
+            ef = np.asarray(emb, dtype=np.float32).flatten()
+            norm = float(np.linalg.norm(ef))
+            if norm >= 1e-6 and len(ef) == mat.shape[1]:
+                queries.append(ef / norm)
+                valid_i.append(i)
+        out = [None] * len(embs)
+        if queries:
+            q_mat = np.stack(queries, axis=0)
+            sims_mat = np.dot(mat, q_mat.T)
+            for col, orig_i in enumerate(valid_i):
+                out[orig_i] = sims_mat[:, col]
+        return out
+
+    def compute_hot_sims_batch(self, embs: list, org_id: str = None):
+        """Batch similarity against today's 1-day hot cache only; returns (sims_list, hot_idx)."""
+        if not embs:
+            return [], []
+        with self.matrix_lock:
+            hot_mat, hot_idx = self._get_daily_hot_slice(org_id)
+            return self._compute_sims_for_matrix(hot_mat, embs), hot_idx
+
     def compute_gallery_sims_batch(self, embs: list, org_id: str = None) -> list:
         """Compute dot-product similarity vectors for multiple query embeddings in one BLAS pass."""
         if not embs:
             return []
         with self.matrix_lock:
             mat, _ = self._get_org_gallery_slice(org_id)
-            if mat is None or len(mat) == 0:
-                return [None] * len(embs)
-            queries = []
-            valid_i = []
-            for i, emb in enumerate(embs):
-                if emb is None:
-                    continue
-                ef = np.asarray(emb, dtype=np.float32).flatten()
-                norm = float(np.linalg.norm(ef))
-                if norm >= 1e-6 and len(ef) == mat.shape[1]:
-                    queries.append(ef / norm)
-                    valid_i.append(i)
-            out = [None] * len(embs)
-            if queries:
-                q_mat = np.stack(queries, axis=0)
-                sims_mat = np.dot(mat, q_mat.T)
-                for col, orig_i in enumerate(valid_i):
-                    out[orig_i] = sims_mat[:, col]
-            return out
+            return self._compute_sims_for_matrix(mat, embs)
 
     def rebuild_watchlist_index(self):
         with self.matrix_lock:
@@ -3309,106 +3582,59 @@ class FaceTrackerEngine:
                 self.watchlist_matrix = None
                 self.watchlist_index = []
 
-    def search_gallery(self, emb: np.ndarray, threshold: float = 0.55, recent_threshold: float = 0.50, recent_seconds: float = 900.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, org_id: str = None, precomputed_sims: np.ndarray = None):
-        with self.matrix_lock:
-            mat, idx_list = self._get_org_gallery_slice(org_id)
-            if mat is None or len(idx_list) == 0:
-                return None, 0.0
-            if precomputed_sims is not None and len(precomputed_sims) == len(idx_list):
-                sims = precomputed_sims
-            else:
-                ef = np.asarray(emb, dtype=np.float32).flatten()
-                norm = np.linalg.norm(ef)
-                if norm < 1e-6:
-                    return None, 0.0
-                query = ef / norm
-                sims = np.dot(mat, query)
-            if len(sims) == 0:
-                return None, 0.0
+    @staticmethod
+    def _is_hot_confident_match(vis: dict, sim: float, threshold: float = 0.55) -> bool:
+        """Require strong similarity before accepting a hot-cache hit without full-gallery fallback."""
+        if vis is None:
+            return False
+        if vis.get('is_enrolled'):
+            return sim >= 0.52
+        return sim >= max(0.56, threshold)
 
-            now_epoch = time.time()
-            k = min(30, len(sims))
-            if len(sims) > k:
-                part_idx = np.argpartition(sims, -k)[-k:]
-                top_k_indices = part_idx[np.argsort(sims[part_idx])[::-1]]
-            else:
-                top_k_indices = np.argsort(sims)[::-1]
-            if len(top_k_indices) == 0 or sims[top_k_indices[0]] < 0.0:
-                return None, 0.0
+    def _match_from_sims(self, sims: np.ndarray, idx_list: list, threshold: float = 0.55, recent_threshold: float = 0.50, recent_seconds: float = 900.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, org_id: str = None):
+        """Evaluate similarity scores against enrolled priority, exit, recent-corridor, and historical rules."""
+        if sims is None or len(sims) == 0 or len(idx_list) == 0:
+            return None, 0.0
 
-            # -----------------------------------------------------------------
-            # TIER 1: ENROLLED HOSPITAL STAFF PRIORITY (ArcFace 512-d / SFace 128-d)
-            # Doctors, consultants, nurses, and registered personnel.
-            # Verified enrolled staff have highest priority across all angle embeddings.
-            # -----------------------------------------------------------------
-            best_enrolled_vis = None
-            best_enrolled_sim = 0.0
-            enr_threshold = 0.42
+        now_epoch = time.time()
+        k = min(30, len(sims))
+        if len(sims) > k:
+            part_idx = np.argpartition(sims, -k)[-k:]
+            top_k_indices = part_idx[np.argsort(sims[part_idx])[::-1]]
+        else:
+            top_k_indices = np.argsort(sims)[::-1]
+        if len(top_k_indices) == 0 or sims[top_k_indices[0]] < 0.0:
+            return None, 0.0
+
+        # TIER 1: ENROLLED HOSPITAL STAFF PRIORITY
+        best_enrolled_vis = None
+        best_enrolled_sim = 0.0
+        enr_threshold = 0.42
+        for idx in top_k_indices:
+            sim = float(sims[idx])
+            if sim < 0.0:
+                break
+            vis = idx_list[idx]
+            if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
+                continue
+            if not vis.get('is_enrolled'):
+                continue
+            cand_gender = vis.get('gender')
+            if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
+                if sim < 0.48 and (gender_conf > 0.92 or (sim < 0.45 and gender_conf > 0.85)):
+                    continue
+            if sim >= enr_threshold and sim > best_enrolled_sim:
+                best_enrolled_vis = vis
+                best_enrolled_sim = sim
+
+        if best_enrolled_vis is not None:
+            return best_enrolled_vis, best_enrolled_sim
+
+        # EXIT CAMERA: auto-enrolled visitor match at >= 0.56
+        if is_exit:
             for idx in top_k_indices:
                 sim = float(sims[idx])
-                if sim < 0.0:
-                    break
-                vis = idx_list[idx]
-                if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
-                    continue
-                if not vis.get('is_enrolled'):
-                    continue
-                cand_gender = vis.get('gender')
-                # For verified enrolled staff with multi-angle biometric vectors, do NOT drop
-                # biometric matches (>= 0.42) just because single-frame instant gender estimation jittered.
-                # Only check gender if query_gender has strong confidence and similarity is borderline (<0.48).
-                if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
-                    if sim < 0.48 and (gender_conf > 0.92 or (sim < 0.45 and gender_conf > 0.85)):
-                        continue
-                if sim >= enr_threshold and sim > best_enrolled_sim:
-                    best_enrolled_vis = vis
-                    best_enrolled_sim = sim
-
-            if best_enrolled_vis is not None:
-                return best_enrolled_vis, best_enrolled_sim
-
-            # -----------------------------------------------------------------
-            # EXIT CAMERA: If no enrolled staff matched, match auto-enrolled visitor
-            # with calibrated confidence (>= 0.56).
-            # -----------------------------------------------------------------
-            if is_exit:
-                for idx in top_k_indices:
-                    sim = float(sims[idx])
-                    if sim < 0.56:
-                        break
-                    vis = idx_list[idx]
-                    if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
-                        continue
-                    cand_gender = vis.get('gender')
-                    if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
-                        continue
-                    return vis, sim
-                return None, 0.0
-
-            # -----------------------------------------------------------------
-            # TIER 2: AUTO-ENROLLED PROFILES (ENTRY / INBOUND ONLY)
-            # -----------------------------------------------------------------
-            # 1. Temporal Corridor Priority: If seen nearby in recent_seconds (15 mins), match with corridor threshold
-            for idx in top_k_indices:
-                sim = float(sims[idx])
-                if sim < recent_threshold:
-                    break
-                vis = idx_list[idx]
-                if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
-                    continue
-
-                cand_gender = vis.get('gender')
-                if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
-                    continue
-
-                last_seen_epoch = vis.get('last_seen_epoch', 0)
-                if (now_epoch - last_seen_epoch) <= recent_seconds:
-                    return vis, sim
-
-            # 2. General Historical Gallery Match
-            for idx in top_k_indices:
-                sim = float(sims[idx])
-                if sim < threshold:
+                if sim < 0.56:
                     break
                 vis = idx_list[idx]
                 if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
@@ -3417,8 +3643,81 @@ class FaceTrackerEngine:
                 if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
                     continue
                 return vis, sim
-
             return None, 0.0
+
+        # TIER 2A: Temporal Corridor Priority
+        for idx in top_k_indices:
+            sim = float(sims[idx])
+            if sim < recent_threshold:
+                break
+            vis = idx_list[idx]
+            if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
+                continue
+            cand_gender = vis.get('gender')
+            if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
+                continue
+            if (now_epoch - vis.get('last_seen_epoch', 0)) <= recent_seconds:
+                return vis, sim
+
+        # TIER 2B: General Historical Gallery Match
+        for idx in top_k_indices:
+            sim = float(sims[idx])
+            if sim < threshold:
+                break
+            vis = idx_list[idx]
+            if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
+                continue
+            cand_gender = vis.get('gender')
+            if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
+                continue
+            return vis, sim
+
+        return None, 0.0
+
+    def search_gallery(self, emb: np.ndarray, threshold: float = 0.55, recent_threshold: float = 0.50, recent_seconds: float = 900.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, org_id: str = None, precomputed_sims: np.ndarray = None, use_hot_cache: bool = True):
+        with self.matrix_lock:
+            query = None
+            if precomputed_sims is None or use_hot_cache:
+                ef = np.asarray(emb, dtype=np.float32).flatten()
+                norm = np.linalg.norm(ef)
+                if norm < 1e-6:
+                    return None, 0.0
+                query = ef / norm
+
+            # Tier 1 Hot Cache: search people already seen today first (< 0.05ms)
+            if use_hot_cache and precomputed_sims is None:
+                hot_mat, hot_idx = self._get_daily_hot_slice(org_id)
+                if hot_mat is not None and len(hot_idx) > 0 and len(query) == hot_mat.shape[1]:
+                    hot_sims = np.dot(hot_mat, query)
+                    hot_vis, hot_sim = self._match_from_sims(
+                        hot_sims, hot_idx,
+                        threshold=threshold, recent_threshold=recent_threshold,
+                        recent_seconds=recent_seconds, query_gender=query_gender,
+                        gender_conf=gender_conf, is_exit=is_exit, org_id=org_id
+                    )
+                    if self._is_hot_confident_match(hot_vis, hot_sim, threshold=threshold):
+                        return hot_vis, hot_sim
+
+            # Tier 2 Full Gallery Fallback: scan full org slice when cold or borderline
+            mat, idx_list = self._get_org_gallery_slice(org_id)
+            if mat is None or len(idx_list) == 0:
+                return None, 0.0
+            if precomputed_sims is not None and len(precomputed_sims) == len(idx_list):
+                sims = precomputed_sims
+            else:
+                if query is None:
+                    ef = np.asarray(emb, dtype=np.float32).flatten()
+                    norm = np.linalg.norm(ef)
+                    if norm < 1e-6:
+                        return None, 0.0
+                    query = ef / norm
+                sims = np.dot(mat, query)
+            return self._match_from_sims(
+                sims, idx_list,
+                threshold=threshold, recent_threshold=recent_threshold,
+                recent_seconds=recent_seconds, query_gender=query_gender,
+                gender_conf=gender_conf, is_exit=is_exit, org_id=org_id
+            )
 
     def search_watchlist(self, emb: np.ndarray, threshold: float = 0.60):
         with self.matrix_lock:
@@ -3437,7 +3736,7 @@ class FaceTrackerEngine:
             return None, best_sim
 
     def add_to_gallery(self, vis: dict, emb: np.ndarray):
-        """Add one embedding row to the in-memory gallery matrix.
+        """Add one embedding row to the in-memory gallery matrix and refresh today's hot bucket.
         Hard cap: max 5 matrix rows per visitor (prevents stationary-person flooding).
         """
         with self.matrix_lock:
@@ -3466,6 +3765,9 @@ class FaceTrackerEngine:
                     self.gallery_index = [vis]
                     self.gallery_orgs = np.array([v_org], dtype=object)
                 self.org_gallery_cache.clear()
+                ckey = self._canon_org(v_org)
+                if ckey in self.daily_hot_by_org and vis_id in self.daily_hot_by_org[ckey]['visitors']:
+                    self._promote_to_daily_hot(vis, live_emb=ef, rebuild=True)
 
 
     def get_next_employee_id(self):
@@ -3545,6 +3847,11 @@ class FaceTrackerEngine:
         except Exception:
             pass
 
+        d_entry = self._get_daily_entry(employee_id, date_str, create=True)
+        emp_org = (v.get('org_id') if v else None) or self.get_active_org()
+        if d_entry is not None and camera_id:
+            d_entry['cameras_visited'].add(camera_id)
+
         # -------------------------------------------------------------
         # ROLE 1: INWARDS / PERIMETER (Transit & Sighting Tracking)
         # Does NOT alter check-in or check-out times or today_status.
@@ -3556,30 +3863,24 @@ class FaceTrackerEngine:
                 v['is_absent_from_premises'] = False
                 v['exit_time_iso'] = None
                 v['today_status'] = 'in_hospital'
-            try:
-                conn = sqlite3.connect(DB_PATH, timeout=5.0)
-                cur = conn.cursor()
-                cur.execute("SELECT id, cameras_visited, sightings_count FROM daily_attendance WHERE employee_id = ? AND date = ?", (employee_id, date_str))
-                row = cur.fetchone()
-                if row:
-                    rec_id, cams_v, scnt = row
-                    cams_set = set((cams_v or '').split(','))
-                    cams_set.add(camera_id)
-                    new_cams_v = ','.join(c for c in cams_set if c)
-                    cur.execute("UPDATE daily_attendance SET cameras_visited = ?, sightings_count = sightings_count + 1 WHERE id = ?", (new_cams_v, rec_id))
-                else:
-                    emp_org = (v.get('org_id') if v else None) or self.get_active_org()
-                    cur.execute("""
-                        INSERT INTO daily_attendance (
-                            employee_id, date, check_in_time, check_in_camera, check_in_camera_name,
-                            check_out_time, check_out_camera, check_out_camera_name,
-                            duration_minutes, status, is_checkout_verified, sightings_count, cameras_visited, org_id
-                        ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 0, 'in_hospital', 0, 1, ?, ?)
-                    """, (employee_id, date_str, camera_id, emp_org))
-                conn.commit()
-                conn.close()
-            except Exception:
-                pass
+            if d_entry is not None:
+                d_entry['sightings_count'] = d_entry.get('sightings_count', 0) + 1
+                d_entry['has_db_row'] = True
+                if not d_entry.get('status') or d_entry.get('status') == 'NOT CHECKED IN':
+                    d_entry['status'] = 'in_hospital'
+                new_cams_v = ','.join(sorted(c for c in d_entry['cameras_visited'] if c)) or camera_id
+            else:
+                new_cams_v = camera_id
+            self.async_db_execute("""
+                INSERT INTO daily_attendance (
+                    employee_id, date, check_in_time, check_in_camera, check_in_camera_name,
+                    check_out_time, check_out_camera, check_out_camera_name,
+                    duration_minutes, status, is_checkout_verified, sightings_count, cameras_visited, org_id
+                ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 0, 'in_hospital', 0, 1, ?, ?)
+                ON CONFLICT(employee_id, date) DO UPDATE SET
+                    cameras_visited = excluded.cameras_visited,
+                    sightings_count = daily_attendance.sightings_count + 1
+            """, (employee_id, date_str, new_cams_v, emp_org))
             return
 
         # -------------------------------------------------------------
@@ -3611,94 +3912,78 @@ class FaceTrackerEngine:
                 return
             self.attendance_cooldowns[cooldown_key] = now_ep
 
-            try:
-                conn = sqlite3.connect(DB_PATH, timeout=10.0)
-                cur = conn.cursor()
-                cur.execute("SELECT id, check_in_time, check_out_time, sightings_count, cameras_visited FROM daily_attendance WHERE employee_id = ? AND date = ?", (employee_id, date_str))
-                row = cur.fetchone()
-                is_first_in = False
-                if not row:
+            is_first_in = False
+            if d_entry is not None:
+                if not d_entry.get('check_in_time'):
+                    d_entry['check_in_time'] = timestamp_iso
                     is_first_in = True
-                    emp_org = (v.get('org_id') if v else None) or self.get_active_org()
-                    cur.execute("""
-                        INSERT INTO daily_attendance (
-                            employee_id, date, check_in_time, check_in_camera, check_in_camera_name,
-                            check_out_time, check_out_camera, check_out_camera_name,
-                            duration_minutes, status, is_checkout_verified, sightings_count, cameras_visited, org_id
-                        ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 'in_hospital', 0, 1, ?, ?)
-                    """, (employee_id, date_str, timestamp_iso, camera_id, cam_name, camera_id, emp_org))
-                else:
-                    rec_id, ex_in, ex_out, scnt, cams_v = row
-                    cams_set = set((cams_v or '').split(','))
-                    cams_set.add(camera_id)
-                    new_cams_v = ','.join(c for c in cams_set if c)
-                    # If check_in_time was not set yet (e.g. seen on internal/exit first), set it now!
-                    # If ex_in already exists, keep ex_in (never overwrite first check-in of the day)
-                    if not ex_in:
-                        is_first_in = True
-                        cur.execute("""
-                            UPDATE daily_attendance SET
-                                check_in_time = ?,
-                                check_in_camera = ?,
-                                check_in_camera_name = ?,
-                                status = 'in_hospital',
-                                is_checkout_verified = 0,
-                                sightings_count = sightings_count + 1,
-                                cameras_visited = ?
-                            WHERE id = ?
-                        """, (timestamp_iso, camera_id, cam_name, new_cams_v, rec_id))
-                    else:
-                        cur.execute("""
-                            UPDATE daily_attendance SET
-                                status = 'in_hospital',
-                                is_checkout_verified = 0,
-                                sightings_count = sightings_count + 1,
-                                cameras_visited = ?
-                            WHERE id = ?
-                        """, (new_cams_v, rec_id))
+                d_entry['status'] = 'in_hospital'
+                d_entry['is_checkout_verified'] = False
+                d_entry['sightings_count'] = d_entry.get('sightings_count', 0) + 1
+                d_entry['has_db_row'] = True
+                new_cams_v = ','.join(sorted(c for c in d_entry['cameras_visited'] if c)) or camera_id
+            else:
+                is_first_in = True
+                new_cams_v = camera_id
 
-                # Check Early Check-In Security Alert (before scheduled shift start)
-                if is_first_in:
-                    try:
-                        s_start = (v.get('shift_start') if v else None) or '09:00'
-                        e_thresh = int((v.get('early_threshold_mins') if v else None) or 30)
-                        dt_cin = datetime.fromisoformat(timestamp_iso).replace(tzinfo=None)
-                        sh_p = [int(p) for p in s_start.split(':')]
-                        d_p = [int(p) for p in date_str.split('-')]
-                        sched_dt = datetime(d_p[0], d_p[1], d_p[2], sh_p[0], sh_p[1] if len(sh_p) > 1 else 0)
-                        if dt_cin < sched_dt:
-                            diff_sec = (sched_dt - dt_cin).total_seconds()
-                            early_m = int(diff_sec / 60)
-                            if early_m >= e_thresh:
-                                eh, em = divmod(early_m, 60)
-                                dur_str = f"{eh}h {em:02d}m" if eh > 0 else f"{early_m}m"
-                                p_name = (v.get('name') if v else None) or employee_id
-                                alt_id = f"ALT-EARLY-{uuid.uuid4().hex[:6].upper()}"
-                                alt_msg = f"Early Check-In Alert: Arrived at {dt_cin.strftime('%I:%M %p')} ({dur_str} before shift start {s_start})"
-                                alt_payload = {
-                                    'id': alt_id,
-                                    'watchlist_id': employee_id,
-                                    'person_name': p_name,
-                                    'reason': alt_msg,
-                                    'camera_id': camera_id,
-                                    'camera_name': cam_name,
-                                    'confidence': 1.0,
-                                    'photo_b64': (v.get('photo_b64') if v else None) or '',
-                                    'timestamp': get_ist_str("%I:%M:%S %p IST")
-                                }
-                                self._broadcast_alert(alt_payload)
-                                self.async_db_execute("""
-                                    INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
-                                """, (alt_id, employee_id, p_name, alt_msg, camera_id, cam_name, 1.0, alt_payload['photo_b64'], timestamp_iso))
-                                cur.execute("UPDATE daily_attendance SET is_early_checkin = 1, early_minutes = ? WHERE employee_id = ? AND date = ?", (early_m, employee_id, date_str))
-                    except Exception as _e_early:
-                        print("[EARLY CHECKIN ALERT EXCEPTION]:", _e_early)
+            early_flag = 0
+            early_m = 0
+            if is_first_in and (d_entry is None or not d_entry.get('early_alert_sent')):
+                try:
+                    s_start = (v.get('shift_start') if v else None) or '09:00'
+                    e_thresh = int((v.get('early_threshold_mins') if v else None) or 30)
+                    dt_cin = datetime.fromisoformat(timestamp_iso).replace(tzinfo=None)
+                    sh_p = [int(p) for p in s_start.split(':')]
+                    d_p = [int(p) for p in date_str.split('-')]
+                    sched_dt = datetime(d_p[0], d_p[1], d_p[2], sh_p[0], sh_p[1] if len(sh_p) > 1 else 0)
+                    if dt_cin < sched_dt:
+                        early_m = int((sched_dt - dt_cin).total_seconds() / 60)
+                        if early_m >= e_thresh:
+                            early_flag = 1
+                            if d_entry is not None:
+                                d_entry['early_alert_sent'] = True
+                            eh, em = divmod(early_m, 60)
+                            dur_str = f"{eh}h {em:02d}m" if eh > 0 else f"{early_m}m"
+                            p_name = (v.get('name') if v else None) or employee_id
+                            alt_id = f"ALT-EARLY-{uuid.uuid4().hex[:6].upper()}"
+                            alt_msg = f"Early Check-In Alert: Arrived at {dt_cin.strftime('%I:%M %p')} ({dur_str} before shift start {s_start})"
+                            alt_payload = {
+                                'id': alt_id,
+                                'watchlist_id': employee_id,
+                                'person_name': p_name,
+                                'reason': alt_msg,
+                                'camera_id': camera_id,
+                                'camera_name': cam_name,
+                                'confidence': 1.0,
+                                'photo_b64': (v.get('photo_b64') if v else None) or '',
+                                'timestamp': get_ist_str("%I:%M:%S %p IST")
+                            }
+                            self._broadcast_alert(alt_payload)
+                            self.async_db_execute("""
+                                INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+                            """, (alt_id, employee_id, p_name, alt_msg, camera_id, cam_name, 1.0, alt_payload['photo_b64'], timestamp_iso))
+                except Exception as _e_early:
+                    print("[EARLY CHECKIN ALERT EXCEPTION]:", _e_early)
 
-                conn.commit()
-                conn.close()
-            except Exception as e:
-                print("[ATTENDANCE ENTRY ERROR]:", e)
+            self.async_db_execute("""
+                INSERT INTO daily_attendance (
+                    employee_id, date, check_in_time, check_in_camera, check_in_camera_name,
+                    check_out_time, check_out_camera, check_out_camera_name,
+                    duration_minutes, status, is_checkout_verified, sightings_count, cameras_visited, org_id,
+                    is_early_checkin, early_minutes
+                ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 'in_hospital', 0, 1, ?, ?, ?, ?)
+                ON CONFLICT(employee_id, date) DO UPDATE SET
+                    check_in_time = COALESCE(NULLIF(daily_attendance.check_in_time, ''), excluded.check_in_time),
+                    check_in_camera = CASE WHEN daily_attendance.check_in_time IS NULL OR daily_attendance.check_in_time = '' THEN excluded.check_in_camera ELSE daily_attendance.check_in_camera END,
+                    check_in_camera_name = CASE WHEN daily_attendance.check_in_time IS NULL OR daily_attendance.check_in_time = '' THEN excluded.check_in_camera_name ELSE daily_attendance.check_in_camera_name END,
+                    status = 'in_hospital',
+                    is_checkout_verified = 0,
+                    sightings_count = daily_attendance.sightings_count + 1,
+                    cameras_visited = excluded.cameras_visited,
+                    is_early_checkin = MAX(COALESCE(daily_attendance.is_early_checkin, 0), excluded.is_early_checkin),
+                    early_minutes = MAX(COALESCE(daily_attendance.early_minutes, 0), excluded.early_minutes)
+            """, (employee_id, date_str, timestamp_iso, camera_id, cam_name, new_cams_v, emp_org, early_flag, early_m))
             return
 
         # -------------------------------------------------------------
@@ -3726,87 +4011,87 @@ class FaceTrackerEngine:
                 return
             self.attendance_cooldowns[cooldown_key] = now_ep
 
-            try:
-                conn = sqlite3.connect(DB_PATH, timeout=10.0)
-                cur = conn.cursor()
-                cur.execute("SELECT id, check_in_time, check_out_time, sightings_count, cameras_visited, duration_minutes FROM daily_attendance WHERE employee_id = ? AND date = ?", (employee_id, date_str))
-                row = cur.fetchone()
-                if not row:
-                    # Seen at exit camera first before any entry record: check_in_time is NULL!
-                    emp_org = (v.get('org_id') if v else None) or self.get_active_org()
-                    cur.execute("""
-                        INSERT INTO daily_attendance (
-                            employee_id, date, check_in_time, check_in_camera, check_in_camera_name,
-                            check_out_time, check_out_camera, check_out_camera_name,
-                            duration_minutes, status, is_checkout_verified, sightings_count, cameras_visited, org_id
-                        ) VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, 0, 'checked_out', 0, 1, ?, ?)
-                    """, (employee_id, date_str, timestamp_iso, camera_id, cam_name, camera_id, emp_org))
+            had_db_row = bool(d_entry.get('has_db_row')) if d_entry else False
+            ex_in = d_entry.get('check_in_time') if d_entry else None
+            if d_entry is not None:
+                d_entry['check_out_time'] = timestamp_iso
+                d_entry['is_checkout_verified'] = False
+                d_entry['sightings_count'] = d_entry.get('sightings_count', 0) + 1
+                d_entry['status'] = 'in_hospital' if had_db_row else 'checked_out'
+                d_entry['has_db_row'] = True
+                new_cams_v = ','.join(sorted(c for c in d_entry['cameras_visited'] if c)) or camera_id
+            else:
+                new_cams_v = camera_id
+
+            dur = 0
+            if had_db_row:
+                calc_duty = self.get_today_duty_minutes(employee_id, date_str)
+                if calc_duty > 0:
+                    dur = calc_duty
+                elif ex_in:
+                    try:
+                        dt_in = datetime.fromisoformat(ex_in)
+                        dt_out = datetime.fromisoformat(timestamp_iso)
+                        dur = max(1, int((dt_out - dt_in).total_seconds() / 60))
+                    except Exception:
+                        dur = (d_entry.get('duration_minutes', 0) if d_entry else 0) or 0
                 else:
-                    rec_id, ex_in, ex_out, scnt, cams_v, prev_dur = row
-                    cams_set = set((cams_v or '').split(','))
-                    cams_set.add(camera_id)
-                    new_cams_v = ','.join(c for c in cams_set if c)
-                    # Calculate cumulative duty minutes across all shifts today
-                    calc_duty = self.get_today_duty_minutes(employee_id, date_str)
-                    if calc_duty > 0:
-                        dur = calc_duty
-                    elif ex_in:
-                        try:
-                            dt_in = datetime.fromisoformat(ex_in)
-                            dt_out = datetime.fromisoformat(timestamp_iso)
-                            dur = max(1, int((dt_out - dt_in).total_seconds() / 60))
-                        except Exception:
-                            dur = prev_dur or 0
-                    else:
-                        dur = prev_dur or 0
-                    cur.execute("""
-                        UPDATE daily_attendance SET
-                            check_out_time = ?,
-                            check_out_camera = ?,
-                            check_out_camera_name = ?,
-                            duration_minutes = ?,
-                            status = 'in_hospital',
-                            is_checkout_verified = 0,
-                            sightings_count = sightings_count + 1,
-                            cameras_visited = ?
-                        WHERE id = ?
-                    """, (timestamp_iso, camera_id, cam_name, dur, new_cams_v, rec_id))
+                    dur = (d_entry.get('duration_minutes', 0) if d_entry else 0) or 0
+                if d_entry is not None:
+                    d_entry['duration_minutes'] = dur
 
-                # Check Late Night Exit Alert (after midnight 12:00 AM, between 00:00 and 05:00)
-                try:
-                    dt_cout = datetime.fromisoformat(timestamp_iso).replace(tzinfo=None)
-                    if 0 <= dt_cout.hour < 5:
-                        night_cooldown_key = (employee_id, 'late_night_exit_alert')
-                        last_night_ts = self.attendance_cooldowns.get(night_cooldown_key, 0)
-                        if (now_ep - last_night_ts) > 3600.0:
-                            self.attendance_cooldowns[night_cooldown_key] = now_ep
-                            p_name = (v.get('name') if v else None) or employee_id
-                            alt_id = f"ALT-NIGHT-{uuid.uuid4().hex[:6].upper()}"
-                            alt_msg = f"Late Night Exit Alert: Departing premises at {dt_cout.strftime('%I:%M %p')} (after midnight 12:00 AM)"
-                            alt_payload = {
-                                'id': alt_id,
-                                'watchlist_id': employee_id,
-                                'person_name': p_name,
-                                'reason': alt_msg,
-                                'camera_id': camera_id,
-                                'camera_name': cam_name,
-                                'confidence': 1.0,
-                                'photo_b64': (v.get('photo_b64') if v else None) or '',
-                                'timestamp': get_ist_str("%I:%M:%S %p IST")
-                            }
-                            self._broadcast_alert(alt_payload)
-                            self.async_db_execute("""
-                                INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
-                            """, (alt_id, employee_id, p_name, alt_msg, camera_id, cam_name, 1.0, alt_payload['photo_b64'], timestamp_iso))
-                            cur.execute("UPDATE daily_attendance SET is_late_exit = 1, late_exit_time = ? WHERE employee_id = ? AND date = ?", (timestamp_iso, employee_id, date_str))
-                except Exception as _e_night:
-                    print("[LATE NIGHT EXIT ALERT EXCEPTION]:", _e_night)
+            late_flag = 0
+            late_ts = None
+            try:
+                dt_cout = datetime.fromisoformat(timestamp_iso).replace(tzinfo=None)
+                if 0 <= dt_cout.hour < 5:
+                    night_cooldown_key = (employee_id, 'late_night_exit_alert')
+                    last_night_ts = self.attendance_cooldowns.get(night_cooldown_key, 0)
+                    if (now_ep - last_night_ts) > 3600.0:
+                        self.attendance_cooldowns[night_cooldown_key] = now_ep
+                        late_flag = 1
+                        late_ts = timestamp_iso
+                        p_name = (v.get('name') if v else None) or employee_id
+                        alt_id = f"ALT-NIGHT-{uuid.uuid4().hex[:6].upper()}"
+                        alt_msg = f"Late Night Exit Alert: Departing premises at {dt_cout.strftime('%I:%M %p')} (after midnight 12:00 AM)"
+                        alt_payload = {
+                            'id': alt_id,
+                            'watchlist_id': employee_id,
+                            'person_name': p_name,
+                            'reason': alt_msg,
+                            'camera_id': camera_id,
+                            'camera_name': cam_name,
+                            'confidence': 1.0,
+                            'photo_b64': (v.get('photo_b64') if v else None) or '',
+                            'timestamp': get_ist_str("%I:%M:%S %p IST")
+                        }
+                        self._broadcast_alert(alt_payload)
+                        self.async_db_execute("""
+                            INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+                        """, (alt_id, employee_id, p_name, alt_msg, camera_id, cam_name, 1.0, alt_payload['photo_b64'], timestamp_iso))
+            except Exception as _e_night:
+                print("[LATE NIGHT EXIT ALERT EXCEPTION]:", _e_night)
 
-                conn.commit()
-                conn.close()
-            except Exception as e:
-                print("[ATTENDANCE EXIT ERROR]:", e)
+            self.async_db_execute("""
+                INSERT INTO daily_attendance (
+                    employee_id, date, check_in_time, check_in_camera, check_in_camera_name,
+                    check_out_time, check_out_camera, check_out_camera_name,
+                    duration_minutes, status, is_checkout_verified, sightings_count, cameras_visited, org_id,
+                    is_late_exit, late_exit_time
+                ) VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, ?, 'checked_out', 0, 1, ?, ?, ?, ?)
+                ON CONFLICT(employee_id, date) DO UPDATE SET
+                    check_out_time = excluded.check_out_time,
+                    check_out_camera = excluded.check_out_camera,
+                    check_out_camera_name = excluded.check_out_camera_name,
+                    duration_minutes = excluded.duration_minutes,
+                    status = 'in_hospital',
+                    is_checkout_verified = 0,
+                    sightings_count = daily_attendance.sightings_count + 1,
+                    cameras_visited = excluded.cameras_visited,
+                    is_late_exit = MAX(COALESCE(daily_attendance.is_late_exit, 0), excluded.is_late_exit),
+                    late_exit_time = COALESCE(excluded.late_exit_time, daily_attendance.late_exit_time)
+            """, (employee_id, date_str, timestamp_iso, camera_id, cam_name, dur, new_cams_v, emp_org, late_flag, late_ts))
             return
 
     def get_today_duty_minutes(self, employee_id: str, date_str: str = None) -> int:
@@ -3815,26 +4100,38 @@ class FaceTrackerEngine:
         if not date_str:
             date_str = get_ist_now().strftime('%Y-%m-%d')
 
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=10.0)
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT camera_id, timestamp
-                FROM visitor_sightings
-                WHERE visitor_id = ? AND timestamp LIKE ?
-                ORDER BY timestamp ASC
-            """, (employee_id, f"{date_str}%"))
-            rows = cur.fetchall()
+        # Fast path: serve directly from 1-day in-memory cache when available
+        d_entry = self.daily_active_cache.get((employee_id, date_str))
+        if d_entry is not None and (d_entry.get('sightings') or d_entry.get('check_in_time') or d_entry.get('has_db_row')):
+            rows = list(d_entry.get('sightings') or [])
+            att_row = (
+                d_entry.get('check_in_time'),
+                d_entry.get('check_out_time'),
+                d_entry.get('status'),
+                1 if d_entry.get('is_checkout_verified') else 0,
+                d_entry.get('duration_minutes') or 0,
+            )
+        else:
+            try:
+                conn = sqlite3.connect(DB_PATH, timeout=10.0)
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT camera_id, timestamp
+                    FROM visitor_sightings
+                    WHERE visitor_id = ? AND timestamp LIKE ?
+                    ORDER BY timestamp ASC
+                """, (employee_id, f"{date_str}%"))
+                rows = cur.fetchall()
 
-            cur.execute("""
-                SELECT check_in_time, check_out_time, status, is_checkout_verified, duration_minutes
-                FROM daily_attendance
-                WHERE employee_id = ? AND date = ?
-            """, (employee_id, date_str))
-            att_row = cur.fetchone()
-            conn.close()
-        except Exception:
-            return 0
+                cur.execute("""
+                    SELECT check_in_time, check_out_time, status, is_checkout_verified, duration_minutes
+                    FROM daily_attendance
+                    WHERE employee_id = ? AND date = ?
+                """, (employee_id, date_str))
+                att_row = cur.fetchone()
+                conn.close()
+            except Exception:
+                return 0
 
         if not rows and not att_row:
             return 0
