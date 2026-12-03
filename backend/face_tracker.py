@@ -547,7 +547,7 @@ class CameraStreamPipeline:
         self.hud_version = 0
 
         det_path = str(MODELS / 'face_detection_yunet_2023mar.onnx')
-        self.detector = cv2.FaceDetectorYN_create(det_path, '', (720, 405), 0.45, 0.3, 1000) if os.path.exists(det_path) else None
+        self.detector = cv2.FaceDetectorYN_create(det_path, '', (960, 540), 0.42, 0.3, 1000) if os.path.exists(det_path) else None
 
         # Start capture and processing threads for this camera
         self.capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
@@ -799,7 +799,7 @@ class CameraStreamPipeline:
                         cmd.extend(["-hwaccel", "cuda"])
                     cmd.extend([
                         "-rtsp_transport", "tcp",
-                        "-timeout", "5000000",
+                        "-timeout", "8000000",
                         "-fflags", "nobuffer+discardcorrupt",
                         "-flags", "low_delay",
                         "-analyzeduration", "500000",
@@ -829,15 +829,15 @@ class CameraStreamPipeline:
                         while self.running and self.generation == gen:
                             if proc.poll() is not None:
                                 break
-                            # Read exactly frame_bytes in chunks with a responsive watchdog
+                            # Read exactly frame_bytes in chunks with a jitter-tolerant watchdog
                             chunks = []
                             remaining = frame_bytes
                             stalled = False
                             while remaining > 0 and self.running and self.generation == gen:
                                 if os.name != 'nt':
-                                    rlist, _, _ = select.select([proc.stdout], [], [], 3.0)
+                                    rlist, _, _ = select.select([proc.stdout], [], [], 8.0)
                                     if not rlist:
-                                        print(f"[{self.camera_id} FFMPEG WATCHDOG]: Stream stalled for 3.0s, restarting decoder...")
+                                        print(f"[{self.camera_id} FFMPEG WATCHDOG]: Stream stalled for 8.0s, restarting decoder...")
                                         stalled = True
                                         break
                                 chunk = proc.stdout.read(min(remaining, 131072))
@@ -1040,10 +1040,10 @@ class CameraStreamPipeline:
         for face in faces:
             x, y, w, h = [int(v) for v in face[:4]]
             det_score = float(face[-1])
-            min_det = 0.45 if is_exit_camera else 0.48
-            # Reject tiny doorway silhouettes: must be close enough for clear biometrics & human verification
-            min_w = 26 if is_exit_camera else 28
-            min_h = 30 if is_exit_camera else 34
+            min_det = 0.42 if is_exit_camera else 0.44
+            # Reject tiny doorway silhouettes while retaining clear mid-range corridor faces (22x26+)
+            min_w = 22
+            min_h = 26
             if det_score < min_det or w < min_w or h < min_h:
                 continue
 
@@ -1081,9 +1081,8 @@ class CameraStreamPipeline:
                 if np.mean(hsv_v < 40) > 0.42:
                     continue
                 # Backlight / Doorway Silhouette rejection:
-                # Underexposed silhouettes at the sunlit doorway have mean brightness < 48.
-                # Clear human-verifiable faces in the corridor have mean brightness >= 48.
-                if np.mean(hsv_v) < 48.0:
+                # Reject near-black silhouettes (< 28) while allowing dimmer indoor corridors (30-47).
+                if np.mean(hsv_v) < 28.0:
                     continue
 
             # ── 1. FAST SPATIAL TRACK MATCHING (O(1), <0.01 ms) ──
@@ -1292,10 +1291,15 @@ class CameraStreamPipeline:
                     if vis_embs:
                         all_sims = [cosine_sim(emb, ve) for ve in vis_embs]
                         max_indiv_sim = max(all_sims)
-                        min_crop_sim = 0.45 if matched_visitor.get('is_enrolled') else (0.52 if is_exit_camera else 0.50)
+                        min_crop_sim = 0.42 if matched_visitor.get('is_enrolled') else (0.52 if is_exit_camera else 0.50)
                         if max_indiv_sim < min_crop_sim:
                             matched_visitor = None
                             max_vis_sim = 0.0
+                        elif matched_visitor.get('is_enrolled') and max_indiv_sim < 0.45:
+                            # Extra clarity guard for borderline 0.42-0.449 enrolled matches
+                            if det_score < 0.60 or quality_score < 22.0:
+                                matched_visitor = None
+                                max_vis_sim = 0.0
 
             # Multi-frame concordance check on exit camera for auto-enrolled profiles
             if is_exit_camera and matched_visitor is not None:
@@ -2062,7 +2066,7 @@ class FaceTrackerEngine:
         arcface_path = str(MODELS / 'w600k_mbf.onnx')
         gender_path = str(MODELS / 'genderage.onnx')
 
-        self.detector = cv2.FaceDetectorYN_create(det_path, '', (720, 405), 0.45, 0.3, 1000)
+        self.detector = cv2.FaceDetectorYN_create(det_path, '', (960, 540), 0.42, 0.3, 1000)
         self.recognizer = cv2.FaceRecognizerSF_create(rec_path, '')
         
         self.arcface_sess = None
@@ -2338,7 +2342,7 @@ class FaceTrackerEngine:
 
     def _detect_faces(self, frame: np.ndarray, detector=None):
         h, w = frame.shape[:2]
-        target_w, target_h = 720, 405
+        target_w, target_h = 960, 540
         small = cv2.resize(frame, (target_w, target_h))
 
         det = detector or self.detector
@@ -2463,12 +2467,12 @@ class FaceTrackerEngine:
             return False, 0.0
 
         # Minimum detection confidence: reject low-confidence noise
-        if det_score < 0.45:
+        if det_score < 0.42:
             return False, 0.0
 
         x, y, w, h = [int(v) for v in face_coords[:4]]
-        # Minimum resolution: 28x34 to ensure valid biometric discriminability & clear human verification
-        if w < 28 or h < 34:
+        # Minimum resolution: 22x26 to preserve mid-range corridor faces while keeping strict landmark geometry
+        if w < 22 or h < 26:
             return False, 0.0
 
         aspect = float(w) / max(float(h), 1.0)
@@ -3309,7 +3313,7 @@ class FaceTrackerEngine:
             # -----------------------------------------------------------------
             best_enrolled_vis = None
             best_enrolled_sim = 0.0
-            enr_threshold = 0.45
+            enr_threshold = 0.42
             for idx in top_k_indices:
                 sim = float(sims[idx])
                 if sim < 0.0:
@@ -3321,10 +3325,10 @@ class FaceTrackerEngine:
                     continue
                 cand_gender = vis.get('gender')
                 # For verified enrolled staff with multi-angle biometric vectors, do NOT drop
-                # biometric matches (>= 0.45) just because single-frame instant gender estimation jittered.
-                # Only check gender if query_gender has extreme confidence (>0.92) and similarity is borderline (<0.48).
+                # biometric matches (>= 0.42) just because single-frame instant gender estimation jittered.
+                # Only check gender if query_gender has strong confidence and similarity is borderline (<0.48).
                 if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
-                    if sim < 0.48 and gender_conf > 0.92:
+                    if sim < 0.48 and (gender_conf > 0.92 or (sim < 0.45 and gender_conf > 0.85)):
                         continue
                 if sim >= enr_threshold and sim > best_enrolled_sim:
                     best_enrolled_vis = vis
