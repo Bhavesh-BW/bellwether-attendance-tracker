@@ -118,6 +118,8 @@ export default function EmployeeRegistry({
   const [ledgerDeptFilter, setLedgerDeptFilter] = useState('all');
   const [ledgerStatusFilter, setLedgerStatusFilter] = useState('all'); // 'all', 'on_duty', 'checked_out', 'absent'
   const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerSelectedIds, setLedgerSelectedIds] = useState(() => new Set());
+  const [ledgerExporting, setLedgerExporting] = useState(false);
   const [absentAwayPage, setAbsentAwayPage] = useState(1);
   const [extendedPage, setExtendedPage] = useState(1);
   const [watchlistPage, setWatchlistPage] = useState(1);
@@ -523,6 +525,67 @@ export default function EmployeeRegistry({
   useEffect(() => {
     setLedgerPage(1);
   }, [ledgerDate, ledgerStatusFilter, ledgerDeptFilter, ledgerSearch, activeOrgId]);
+
+  useEffect(() => {
+    setLedgerSelectedIds(new Set());
+  }, [ledgerDate, activeOrgId]);
+
+  const handleExportLedgerExcel = async (exportSelectedOnly = false) => {
+    if (ledgerExporting) return;
+    const statusLabels = {
+      all: 'All Staff',
+      enrolled: 'Enrolled',
+      auto: 'Auto ID',
+      on_duty: 'On Duty',
+      checked_out: 'Checked Out',
+      absent: 'Absent',
+      early: 'Early In',
+      late_in: 'Late In',
+      late_exit: 'Late Night'
+    };
+    const activeTabLabel = statusLabels[ledgerStatusFilter] || ledgerStatusFilter;
+    const selectedArr = Array.from(ledgerSelectedIds);
+    if (exportSelectedOnly && selectedArr.length === 0) return;
+
+    setLedgerExporting(true);
+    try {
+      const res = await fetch('/api/attendance/export/ledger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          org_id: activeOrgId || 'medanta',
+          date: ledgerDate,
+          status: exportSelectedOnly ? 'all' : ledgerStatusFilter,
+          dept: exportSelectedOnly ? 'all' : ledgerDeptFilter,
+          search: exportSelectedOnly ? '' : ledgerSearch,
+          filter_label: exportSelectedOnly ? `Selected (${selectedArr.length})` : `${activeTabLabel}${ledgerDeptFilter !== 'all' ? ` • ${ledgerDeptFilter}` : ''}`,
+          employee_ids: exportSelectedOnly ? selectedArr : null
+        })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get('Content-Disposition') || '';
+      const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+      const fallbackSlug = exportSelectedOnly ? `selected_${selectedArr.length}` : ledgerStatusFilter;
+      const filename = fnMatch ? fnMatch[1] : `attendance_ledger_${activeOrgId || 'medanta'}_${ledgerDate}_${fallbackSlug}.xlsx`;
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      showNotice(`✓ Exported Excel (${exportSelectedOnly ? `${selectedArr.length} selected` : activeTabLabel}) for ${ledgerDate}`);
+    } catch (err) {
+      showNotice(err.message || 'Excel export failed', false);
+    } finally {
+      setLedgerExporting(false);
+    }
+  };
 
   useEffect(() => {
     setLedgerData(null);
@@ -2863,7 +2926,80 @@ export default function EmployeeRegistry({
               </div>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {ledgerSelectedIds.size > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleExportLedgerExcel(true)}
+                    disabled={ledgerExporting}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      padding: '6px 12px',
+                      borderRadius: '7px',
+                      backgroundColor: '#0284c7',
+                      color: '#ffffff',
+                      border: 'none',
+                      fontSize: '12px',
+                      fontWeight: '800',
+                      cursor: ledgerExporting ? 'wait' : 'pointer',
+                      boxShadow: '0 2px 4px rgba(2, 132, 199, 0.25)'
+                    }}
+                    title="Download Excel containing only the selected employees"
+                  >
+                    <span>📥</span>
+                    <span>{ledgerExporting ? 'Exporting...' : `Export Selected (${ledgerSelectedIds.size})`}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLedgerSelectedIds(new Set())}
+                    style={{
+                      padding: '5px 9px',
+                      borderRadius: '6px',
+                      border: '1px solid #cbd5e1',
+                      backgroundColor: '#f8fafc',
+                      color: '#64748b',
+                      fontSize: '11px',
+                      fontWeight: '700',
+                      cursor: 'pointer'
+                    }}
+                    title="Clear selected rows"
+                  >
+                    ✕ Clear
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => handleExportLedgerExcel(false)}
+                disabled={ledgerExporting}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  padding: '6px 12px',
+                  borderRadius: '7px',
+                  backgroundColor: '#059669',
+                  color: '#ffffff',
+                  border: 'none',
+                  fontSize: '12px',
+                  fontWeight: '800',
+                  cursor: ledgerExporting ? 'wait' : 'pointer',
+                  boxShadow: '0 2px 4px rgba(5, 150, 105, 0.22)'
+                }}
+                title="Download Excel for current Shift Date and active Tab/Filters"
+              >
+                <span>📥</span>
+                <span>
+                  {ledgerExporting
+                    ? 'Exporting...'
+                    : `Export Excel (${({ all: 'All', enrolled: 'Enrolled', auto: 'Auto ID', on_duty: 'On Duty', checked_out: 'Checked Out', absent: 'Absent', early: 'Early In', late_in: 'Late In', late_exit: 'Late Night' }[ledgerStatusFilter] || ledgerStatusFilter)})`}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => fetchLedger(false)}
@@ -2927,6 +3063,25 @@ export default function EmployeeRegistry({
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '12px' }}>
               <thead>
                 <tr style={{ backgroundColor: '#f8fafc', borderBottom: '1px solid #e2e8f0', color: '#475569' }}>
+                  <th style={{ padding: '10px 8px 10px 14px', width: '34px' }}>
+                    <input
+                      type="checkbox"
+                      checked={pagedLedgerEmployees.length > 0 && pagedLedgerEmployees.every(e => ledgerSelectedIds.has(e.employee_id))}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setLedgerSelectedIds(prev => {
+                          const next = new Set(prev);
+                          pagedLedgerEmployees.forEach(emp => {
+                            if (checked) next.add(emp.employee_id);
+                            else next.delete(emp.employee_id);
+                          });
+                          return next;
+                        });
+                      }}
+                      title="Select / deselect all visible rows on this page"
+                      style={{ width: '15px', height: '15px', cursor: 'pointer', accentColor: '#0f766e' }}
+                    />
+                  </th>
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>Employee</th>
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>Status</th>
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>First In (Entry)</th>
@@ -2942,7 +3097,7 @@ export default function EmployeeRegistry({
               <tbody>
                 {(!ledgerData && ledgerLoading) ? (
                   <tr>
-                    <td colSpan="10" style={{ padding: '48px 20px', textAlign: 'center', color: '#64748b' }}>
+                    <td colSpan="11" style={{ padding: '48px 20px', textAlign: 'center', color: '#64748b' }}>
                       <LoadingSpinner
                         size={32}
                         color="#0f766e"
@@ -2955,7 +3110,7 @@ export default function EmployeeRegistry({
                   </tr>
                 ) : pagedLedgerEmployees.length === 0 ? (
                   <tr>
-                    <td colSpan="10" style={{ padding: '36px', textAlign: 'center', color: '#94a3b8' }}>
+                    <td colSpan="11" style={{ padding: '36px', textAlign: 'center', color: '#94a3b8' }}>
                       No staff attendance records found for {ledgerDate} matching current filters.
                     </td>
                   </tr>
@@ -2968,18 +3123,36 @@ export default function EmployeeRegistry({
                     const isCheckedOut = emp.status === 'Checked Out';
                     const isAbsent = emp.status === 'Absent';
                     const avatar = emp.photo_b64 || (emp.crops && emp.crops[0]);
+                    const isSelected = ledgerSelectedIds.has(emp.employee_id);
+                    const rowBg = isSelected ? '#ecfdf5' : (idx % 2 === 0 ? '#ffffff' : '#fafbfc');
 
                     return (
                       <tr
                         key={emp.employee_id}
                         style={{
                           borderBottom: '1px solid #f1f5f9',
-                          backgroundColor: idx % 2 === 0 ? '#ffffff' : '#fafbfc',
+                          backgroundColor: rowBg,
                           transition: 'background 0.15s ease'
                         }}
-                        onMouseEnter={e => e.currentTarget.style.backgroundColor = '#f0fdfa'}
-                        onMouseLeave={e => e.currentTarget.style.backgroundColor = idx % 2 === 0 ? '#ffffff' : '#fafbfc'}
+                        onMouseEnter={e => e.currentTarget.style.backgroundColor = isSelected ? '#d1fae5' : '#f0fdfa'}
+                        onMouseLeave={e => e.currentTarget.style.backgroundColor = rowBg}
                       >
+                        <td style={{ padding: '10px 8px 10px 14px' }} onClick={e => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setLedgerSelectedIds(prev => {
+                                const next = new Set(prev);
+                                if (checked) next.add(emp.employee_id);
+                                else next.delete(emp.employee_id);
+                                return next;
+                              });
+                            }}
+                            style={{ width: '15px', height: '15px', cursor: 'pointer', accentColor: '#0f766e' }}
+                          />
+                        </td>
                         {/* Employee */}
                         <td style={{ padding: '10px 14px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>

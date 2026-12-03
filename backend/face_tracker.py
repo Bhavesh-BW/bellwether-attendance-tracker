@@ -5028,6 +5028,47 @@ class FaceTrackerEngine:
             'shift_name': shift_name
         }
 
+    @staticmethod
+    def _filter_ledger_records(records: list, status_filter: str = 'all', dept_filter: str = 'all', search: str = '', employee_ids=None) -> list:
+        """Filter attendance ledger records by tab status, department, search text, and/or selected IDs."""
+        st_f = str(status_filter or 'all').strip().lower()
+        dp_f = str(dept_filter or 'all').strip()
+        q_f = str(search or '').strip().lower()
+        id_set = {str(eid).strip() for eid in employee_ids if str(eid).strip()} if employee_ids else None
+
+        filtered = []
+        for rec in records:
+            if id_set is not None and str(rec.get('employee_id') or '') not in id_set:
+                continue
+            if st_f == 'enrolled' and not rec.get('is_enrolled'):
+                continue
+            if st_f == 'auto' and rec.get('is_enrolled'):
+                continue
+            if st_f == 'on_duty' and rec.get('status') != 'On Duty':
+                continue
+            if st_f == 'checked_out' and rec.get('status') != 'Checked Out':
+                continue
+            if st_f == 'absent' and rec.get('status') != 'Absent':
+                continue
+            if st_f == 'early' and not rec.get('is_early_checkin'):
+                continue
+            if st_f == 'late_in' and not rec.get('is_late_arrival'):
+                continue
+            if st_f == 'late_exit' and not rec.get('is_late_night_exit'):
+                continue
+            if dp_f != 'all' and (rec.get('department') or 'General Staff') != dp_f:
+                continue
+            if q_f:
+                if (
+                    q_f not in str(rec.get('employee_id') or '').lower()
+                    and q_f not in str(rec.get('name') or '').lower()
+                    and q_f not in str(rec.get('department') or '').lower()
+                    and q_f not in str(rec.get('designation') or '').lower()
+                ):
+                    continue
+            filtered.append(rec)
+        return filtered
+
     def get_attendance_ledger(
         self,
         org_id: str = None,
@@ -5041,6 +5082,7 @@ class FaceTrackerEngine:
         status_filter: str = 'all',
         dept_filter: str = 'all',
         search: str = '',
+        employee_ids=None,
     ) -> dict:
         if not org_id:
             org_id = self.get_active_org()
@@ -5429,44 +5471,24 @@ class FaceTrackerEngine:
         }
 
         date_range_lbl = f"{date_list[0]} to {date_list[-1]}" if len(date_list) > 1 else primary_date
-        out_employees = records
+        has_filters = (
+            str(status_filter or 'all').strip().lower() != 'all'
+            or str(dept_filter or 'all').strip() != 'all'
+            or bool(str(search or '').strip())
+            or (employee_ids is not None)
+        )
+        filtered_recs = self._filter_ledger_records(
+            records,
+            status_filter=status_filter,
+            dept_filter=dept_filter,
+            search=search,
+            employee_ids=employee_ids,
+        ) if (paginated or has_filters) else records
+        out_employees = filtered_recs
         pagination_meta = {}
         if paginated:
             page_num = max(1, int(page or 1))
             psize = max(1, min(100, int(page_size or 15)))
-            st_f = str(status_filter or 'all').strip().lower()
-            dp_f = str(dept_filter or 'all').strip()
-            q_f = str(search or '').strip().lower()
-
-            filtered_recs = []
-            for rec in records:
-                if st_f == 'enrolled' and not rec.get('is_enrolled'):
-                    continue
-                if st_f == 'auto' and rec.get('is_enrolled'):
-                    continue
-                if st_f == 'on_duty' and rec.get('status') != 'On Duty':
-                    continue
-                if st_f == 'checked_out' and rec.get('status') != 'Checked Out':
-                    continue
-                if st_f == 'absent' and rec.get('status') != 'Absent':
-                    continue
-                if st_f == 'early' and not rec.get('is_early_checkin'):
-                    continue
-                if st_f == 'late_in' and not rec.get('is_late_arrival'):
-                    continue
-                if st_f == 'late_exit' and not rec.get('is_late_night_exit'):
-                    continue
-                if dp_f != 'all' and (rec.get('department') or 'General Staff') != dp_f:
-                    continue
-                if q_f:
-                    if (
-                        q_f not in str(rec.get('employee_id') or '').lower()
-                        and q_f not in str(rec.get('name') or '').lower()
-                        and q_f not in str(rec.get('department') or '').lower()
-                        and q_f not in str(rec.get('designation') or '').lower()
-                    ):
-                        continue
-                filtered_recs.append(rec)
 
             total_filtered = len(filtered_recs)
             total_pages = max(1, (total_filtered + psize - 1) // psize)
@@ -8572,19 +8594,17 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
 
         if path in ('/api/attendance/export/ledger', '/api/attendance/export-ledger'):
             params = urllib.parse.parse_qs(parsed.query)
-            date_str = params.get('date', [get_ist_date_str()])[0]
-            org_id = params.get('org', params.get('org_id', [tracker.get_active_org()]))[0]
-            ledger = tracker.get_attendance_ledger(org_id=org_id, date_str=date_str)
-            if not export_attendance_ledger_excel:
-                return self.send_json(500, {'error': 'openpyxl / excel exporter not available'})
-            xlsx_bytes = export_attendance_ledger_excel(
-                records=ledger.get('employees', []),
-                summary=ledger.get('summary', {}),
-                date_str=date_str,
-                org_id=org_id
+            raw_ids = params.get('employee_ids', [''])[0]
+            emp_ids = [x.strip() for x in raw_ids.split(',') if x.strip()] if raw_ids else None
+            return self._handle_export_ledger_excel(
+                org_id=params.get('org', params.get('org_id', [tracker.get_active_org()]))[0],
+                date_str=params.get('date', [get_ist_date_str()])[0],
+                status_filter=params.get('status', ['all'])[0],
+                dept_filter=params.get('dept', ['all'])[0],
+                search=params.get('search', [''])[0],
+                employee_ids=emp_ids,
+                filter_label=params.get('filter_label', [None])[0],
             )
-            filename = f"attendance_ledger_{org_id}_{date_str}.xlsx"
-            return self.send_binary(200, xlsx_bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename)
 
         if path in ('/api/attendance/export/absences', '/api/attendance/export-absences'):
             params = urllib.parse.parse_qs(parsed.query)
@@ -9315,7 +9335,64 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             tracker._broadcast_alert(test_alert)
             return self.send_json(200, {'success': True, 'alert': test_alert})
 
+        if path in ('/api/attendance/export/ledger', '/api/attendance/export-ledger'):
+            emp_ids = body.get('employee_ids')
+            if isinstance(emp_ids, str):
+                emp_ids = [x.strip() for x in emp_ids.split(',') if x.strip()] or None
+            return self._handle_export_ledger_excel(
+                org_id=body.get('org_id') or body.get('org') or tracker.get_active_org(),
+                date_str=body.get('date') or get_ist_date_str(),
+                status_filter=body.get('status', 'all'),
+                dept_filter=body.get('dept', 'all'),
+                search=body.get('search', ''),
+                employee_ids=emp_ids,
+                filter_label=body.get('filter_label'),
+            )
+
         return self.send_json(404, {'error': 'Endpoint not found'})
+
+    def _handle_export_ledger_excel(self, org_id: str, date_str: str, status_filter: str = 'all', dept_filter: str = 'all', search: str = '', employee_ids=None, filter_label: str = None):
+        """Export filtered or selected Attendance & Shift Ledger records into a styled .xlsx download."""
+        if not export_attendance_ledger_excel:
+            return self.send_json(500, {'error': 'openpyxl / excel exporter not available'})
+        ledger = tracker.get_attendance_ledger(
+            org_id=org_id,
+            date_str=date_str,
+            status_filter=status_filter,
+            dept_filter=dept_filter,
+            search=search,
+            employee_ids=employee_ids,
+        )
+        records = ledger.get('employees', [])
+        if not filter_label:
+            parts = []
+            if status_filter and status_filter != 'all':
+                parts.append(str(status_filter).replace('_', ' ').title())
+            if dept_filter and dept_filter != 'all':
+                parts.append(str(dept_filter))
+            if employee_ids:
+                parts.append(f"Selected ({len(records)})")
+            filter_label = ' • '.join(parts) if parts else None
+
+        xlsx_bytes = export_attendance_ledger_excel(
+            records=records,
+            summary=ledger.get('summary', {}),
+            date_str=date_str,
+            org_id=org_id,
+            filter_label=filter_label,
+        )
+        slug_parts = [str(org_id or 'org'), str(date_str)]
+        if employee_ids:
+            slug_parts.append(f"selected_{len(records)}")
+        elif status_filter and status_filter != 'all':
+            slug_parts.append(str(status_filter).lower())
+        filename = f"attendance_ledger_{'_'.join(slug_parts)}.xlsx"
+        return self.send_binary(
+            200,
+            xlsx_bytes,
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            filename,
+        )
 
     def _serve_static(self, path: str):
         if path == '/' or not path:

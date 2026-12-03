@@ -16,16 +16,32 @@ def create_thin_border(border_color='CBD5E1'):
     return Border(left=s, right=s, top=s, bottom=s)
 
 
-def export_attendance_ledger_excel(records, summary, date_str, org_id="bellwether"):
+def export_attendance_ledger_excel(records, summary, date_str, org_id="bellwether", filter_label=None):
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = f"Attendance_{date_str}"
+    ws.title = f"Attendance_{date_str}"[:31]
     ws.views.sheetView[0].showGridLines = True
+
+    # Recompute KPI summary over exported records when filtered/selected
+    rec_total = len(records)
+    on_duty_c = sum(1 for r in records if r.get('status') == 'On Duty')
+    chk_out_c = sum(1 for r in records if r.get('status') == 'Checked Out')
+    absent_c = sum(1 for r in records if r.get('status') == 'Absent')
+    early_c = sum(1 for r in records if r.get('is_early_checkin'))
+    late_in_c = sum(1 for r in records if r.get('is_late_arrival'))
+    late_exit_c = sum(1 for r in records if r.get('is_late_night_exit'))
+    active_recs = [r for r in records if r.get('status') != 'Absent']
+    avg_w_mins = int(round(sum(int(r.get('working_minutes') or 0) for r in active_recs) / len(active_recs))) if active_recs else int(summary.get('avg_working_minutes') or 0)
+    avg_b_mins = int(round(sum(int(r.get('break_minutes') or 0) for r in active_recs) / len(active_recs))) if active_recs else int(summary.get('avg_break_minutes') or 0)
+    avg_prod = round(sum(float(r.get('productivity_pct') or 0) for r in active_recs) / len(active_recs), 1) if active_recs else float(summary.get('avg_productivity_pct') or 0)
+    aw_h, aw_m = divmod(avg_w_mins, 60)
+    ab_h, ab_m = divmod(avg_b_mins, 60)
 
     # 1. Main Header Title
     ws.merge_cells("A1:O1")
     title_cell = ws["A1"]
-    title_cell.value = f"{str(org_id).upper()} — Daily Attendance & Shift Movement Ledger ({date_str})"
+    filter_suffix = f" | {filter_label}" if filter_label else ""
+    title_cell.value = f"{str(org_id).upper()} — Daily Attendance & Shift Movement Ledger ({date_str}{filter_suffix})"
     title_cell.font = Font(name="Segoe UI", size=14, bold=True, color="FFFFFF")
     title_cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
     title_cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -35,16 +51,16 @@ def export_attendance_ledger_excel(records, summary, date_str, org_id="bellwethe
     ws.merge_cells("A2:O2")
     kpi_cell = ws["A2"]
     kpi_cell.value = (
-        f"Staff Enrolled: {summary.get('total_staff', len(records))}  |  "
-        f"On Duty: {summary.get('on_duty_count', 0)}  |  "
-        f"Completed: {summary.get('checked_out_count', 0)}  |  "
-        f"Absent: {summary.get('absent_count', 0)}  |  "
-        f"Early Arrivals: {summary.get('early_checkin_count', 0)}  |  "
-        f"Late Arrivals: {summary.get('late_arrivals_count', 0)}  |  "
-        f"Late Night Exits: {summary.get('late_night_exit_count', 0)}  |  "
-        f"Avg Working: {summary.get('avg_working_str', '0h 00m')}  |  "
-        f"Avg Break: {summary.get('avg_break_str', '0h 00m')}  |  "
-        f"Productivity: {summary.get('avg_productivity_pct', 0)}%"
+        f"Exported Staff: {rec_total}  |  "
+        f"On Duty: {on_duty_c}  |  "
+        f"Completed: {chk_out_c}  |  "
+        f"Absent: {absent_c}  |  "
+        f"Early Arrivals: {early_c}  |  "
+        f"Late Arrivals: {late_in_c}  |  "
+        f"Late Night Exits: {late_exit_c}  |  "
+        f"Avg Working: {aw_h}h {aw_m:02d}m  |  "
+        f"Avg Break: {ab_h}h {ab_m:02d}m  |  "
+        f"Productivity: {avg_prod}%"
     )
     kpi_cell.font = Font(name="Segoe UI", size=9, bold=True, color="0F766E")
     kpi_cell.fill = PatternFill(start_color="CCFBF1", end_color="CCFBF1", fill_type="solid")
