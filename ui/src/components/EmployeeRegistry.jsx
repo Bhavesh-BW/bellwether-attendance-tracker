@@ -196,7 +196,8 @@ export default function EmployeeRegistry({
     shift_name: 'General Shift',
     shift_start: '09:00',
     shift_end: '18:00',
-    early_threshold_mins: 30
+    early_threshold_mins: 30,
+    is_ignored: false
   });
   const [editEmployeeCrops, setEditEmployeeCrops] = useState([]);
   const [isEditPhotoLoading, setIsEditPhotoLoading] = useState(false);
@@ -303,7 +304,8 @@ export default function EmployeeRegistry({
       shift_name: v.shift_name || 'General Shift',
       shift_start: v.shift_start || '09:00',
       shift_end: v.shift_end || '18:00',
-      early_threshold_mins: v.early_threshold_mins !== undefined ? v.early_threshold_mins : 30
+      early_threshold_mins: v.early_threshold_mins !== undefined ? v.early_threshold_mins : 30,
+      is_ignored: Boolean(v.is_ignored)
     });
   };
 
@@ -324,7 +326,8 @@ export default function EmployeeRegistry({
           shift_name: editEmployeeForm.shift_name || 'General Shift',
           shift_start: editEmployeeForm.shift_start || '09:00',
           shift_end: editEmployeeForm.shift_end || '18:00',
-          early_threshold_mins: parseInt(editEmployeeForm.early_threshold_mins, 10) || 30
+          early_threshold_mins: parseInt(editEmployeeForm.early_threshold_mins, 10) || 30,
+          is_ignored: Boolean(editEmployeeForm.is_ignored)
         })
       });
       const data = await res.json();
@@ -886,7 +889,7 @@ export default function EmployeeRegistry({
   const [editForm, setEditForm] = useState({});
   const [saving, setSaving] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
-  const [addForm, setAddForm] = useState({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30 });
+  const [addForm, setAddForm] = useState({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30, is_ignored: false });
   const [facePhotos, setFacePhotos] = useState([]);
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState(null);
@@ -1344,7 +1347,8 @@ export default function EmployeeRegistry({
       shift_name: v.shift_name || 'General Shift',
       shift_start: v.shift_start || '09:00',
       shift_end: v.shift_end || '18:00',
-      early_threshold_mins: v.early_threshold_mins !== undefined ? v.early_threshold_mins : 30
+      early_threshold_mins: v.early_threshold_mins !== undefined ? v.early_threshold_mins : 30,
+      is_ignored: Boolean(v.is_ignored)
     });
   };
 
@@ -1410,14 +1414,15 @@ export default function EmployeeRegistry({
           shift_name: addForm.shift_name || 'General Shift',
           shift_start: addForm.shift_start || '09:00',
           shift_end: addForm.shift_end || '18:00',
-          early_threshold_mins: parseInt(addForm.early_threshold_mins, 10) || 30
+          early_threshold_mins: parseInt(addForm.early_threshold_mins, 10) || 30,
+          is_ignored: Boolean(addForm.is_ignored)
         })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Enroll failed');
       const assignedName = data.employee?.name || data.employee?.id || empName;
       showNotice(`✓ Added & enrolled profile ${assignedName} with ${facePhotos.length || 1} angle biometric vector(s)`);
-      setAddForm({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30 });
+      setAddForm({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30, is_ignored: false });
       clearPhotos();
       setAddOpen(false);
       setSortBy('latest_seen');
@@ -1843,6 +1848,28 @@ export default function EmployeeRegistry({
                   {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
                 </select>
               </div>
+
+              <label style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 10px',
+                borderRadius: '6px',
+                border: addForm.is_ignored ? '1px solid #64748b' : '1px solid #e2e8f0',
+                backgroundColor: addForm.is_ignored ? '#f1f5f9' : '#fff',
+                fontSize: '11px',
+                fontWeight: '700',
+                color: '#334155',
+                cursor: 'pointer'
+              }} title="Enroll counter security guards here so cameras ignore them and stop false-matching other staff">
+                <input
+                  type="checkbox"
+                  checked={Boolean(addForm.is_ignored)}
+                  onChange={e => setAddForm(p => ({ ...p, is_ignored: e.target.checked }))}
+                  style={{ accentColor: '#475569', cursor: 'pointer' }}
+                />
+                <span>🛡️ Security Desk / Exclude from Tracking</span>
+              </label>
 
               {/* Shift Timings */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
@@ -2433,6 +2460,13 @@ export default function EmployeeRegistry({
                                   <span style={{ fontSize: '9px', fontWeight: '800', padding: '1px 6px', borderRadius: '4px',
                                     backgroundColor: '#fee2e2', color: '#dc2626', border: '1px solid #f87171' }}>
                                     🚨 BLACKLISTED
+                                  </span>
+                                )}
+                                {v.is_ignored && (
+                                  <span style={{ fontSize: '9px', fontWeight: '800', padding: '1px 6px', borderRadius: '4px',
+                                    backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #94a3b8' }}
+                                    title="Security Desk Guard — Ignored by Attendance & Journey Tracking">
+                                    🛡️ EXCLUDED
                                   </span>
                                 )}
                                 {v.restricted_cameras && v.restricted_cameras.length > 0 && (
@@ -6844,6 +6878,28 @@ export default function EmployeeRegistry({
                       boxSizing: 'border-box'
                     }}
                   />
+                </div>
+              </div>
+
+              {/* EXCLUDED / SECURITY DESK GUARD TOGGLE */}
+              <div style={{
+                marginBottom: '12px',
+                padding: '10px 14px',
+                borderRadius: '8px',
+                backgroundColor: editEmployeeForm.is_ignored ? '#f1f5f9' : '#f8fafc',
+                border: editEmployeeForm.is_ignored ? '1.5px solid #64748b' : '1px solid #e2e8f0'
+              }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: '800', color: '#1e293b' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editEmployeeForm.is_ignored)}
+                    onChange={e => setEditEmployeeForm(p => ({ ...p, is_ignored: e.target.checked }))}
+                    style={{ width: '15px', height: '15px', accentColor: '#475569', cursor: 'pointer' }}
+                  />
+                  <span>🛡️ Security Desk / Exclude from Attendance & Journey Tracking</span>
+                </label>
+                <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px', marginLeft: '23px' }}>
+                  Enable this for stationary counter security personnel so cameras absorb their face without logging sightings or false-matching other staff.
                 </div>
               </div>
 

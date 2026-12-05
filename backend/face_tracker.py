@@ -302,7 +302,8 @@ def init_db():
         ('shift_name', "TEXT DEFAULT 'General Shift'"),
         ('shift_start', "TEXT DEFAULT '09:00'"),
         ('shift_end', "TEXT DEFAULT '18:00'"),
-        ('early_threshold_mins', 'INTEGER DEFAULT 30')
+        ('early_threshold_mins', 'INTEGER DEFAULT 30'),
+        ('is_ignored', 'INTEGER DEFAULT 0')
     ]:
         try:
             cur.execute(f'ALTER TABLE unique_visitors ADD COLUMN {col[0]} {col[1]}')
@@ -1090,7 +1091,12 @@ class CameraStreamPipeline:
             if det_score < min_det or w < min_w or h < min_h:
                 continue
 
+            cx = x + w / 2.0
+            cy = y + h / 2.0
             if is_exit_camera and x > int(W_f * 0.9375) and y > int(H_f * 0.9028):
+                continue
+            # Exclude security desk counter pocket on Medanta staff_exit (bottom-right L-shaped desk; commuters walk left/front)
+            if self.camera_id == 'staff_exit' and cx > (W_f * 0.68) and cy > (H_f * 0.45):
                 continue
             if y > int(H_f * 0.854) or (y + h) > int(H_f * 0.979):
                 continue
@@ -1101,8 +1107,6 @@ class CameraStreamPipeline:
                 if (math.hypot(le_x - re_x, le_y - re_y) / max(w, 1)) < 0.14:
                     continue
 
-            cx = x + w / 2.0
-            cy = y + h / 2.0
             y1, y2 = max(0, y), min(H_f, y + h)
             x1, x2 = max(0, x), min(W_f, x + w)
             face_crop = frame[y1:y2, x1:x2] if y2 > y1 and x2 > x1 else None
@@ -1268,6 +1272,7 @@ class CameraStreamPipeline:
                             'org_id': cam_org, 'camera_id': self.camera_id,
                             'camera_name': self.name, 'camera_role': cam_role_val,
                             'is_exit_camera': is_exit_camera,
+                            'frame_h': H_f, 'frame_w': W_f,
                         })
                     except queue.Full:
                         pass
@@ -1283,6 +1288,7 @@ class CameraStreamPipeline:
                                 'org_id': cam_org, 'camera_id': self.camera_id,
                                 'camera_name': self.name, 'camera_role': cam_role_val,
                                 'is_exit_camera': is_exit_camera,
+                                'frame_h': H_f, 'frame_w': W_f,
                             })
                         except queue.Full:
                             pass
@@ -1309,6 +1315,7 @@ class CameraStreamPipeline:
                             'org_id': cam_org, 'camera_id': self.camera_id,
                             'camera_name': self.name, 'camera_role': cam_role_val,
                             'is_exit_camera': is_exit_camera,
+                            'frame_h': H_f, 'frame_w': W_f,
                         })
                     except queue.Full:
                         pass
@@ -1353,6 +1360,10 @@ class CameraStreamPipeline:
                 color = (30, 30, 235)  # Alert Red Bounding Box
                 tag = f"RESTRICTED INTRUSION: {emp_display_title.upper()}"
                 tag_bg = (20, 20, 200)
+            elif v_profile.get('is_ignored') or t_threat == 'Security Desk (Ignored)':
+                color = (140, 140, 140)
+                tag = f"SECURITY DESK (EXCLUDED)"
+                tag_bg = (55, 65, 81)
             elif not t_vid:
                 color = (0, 200, 255)  # Amber / Capturing
                 tag = "CAPTURING FACE..."
@@ -1629,6 +1640,7 @@ class FaceTrackerEngine:
         self.attendance_cooldowns = {}
         self.sighting_cooldowns = {}
         self.transit_cooldowns = {}
+        self.last_gate_role_event = {}
         self.last_zone_intrusion_time = {}
         self.active_camera_sessions = {}
         self.recent_auto_enrolled = collections.deque(maxlen=30)
@@ -2493,6 +2505,57 @@ class FaceTrackerEngine:
             float(best_ru_sim or 0.0), near_id, near_name, gender or 'male', int(age or 28)
         ))
 
+    def _should_suppress_gate_pingpong(self, job: dict, matched_visitor: dict, now_epoch: float) -> bool:
+        """
+        Prevent false IN<->OUT ping-pong on facing entry/exit cameras sharing the bag-check counter:
+        1. Suppress tracks clearly walking away up-frame on paired gate cameras (staff / staff_exit).
+        2. Suppress opposite-role gate blips within 75s after Entry (bag check head-turn toward Exit)
+           or 45s after Exit unless the track shows a genuine deep-corridor approach.
+        """
+        cam_id = str(job.get('camera_id') or '').lower()
+        cam_role = str(job.get('camera_role') or '').lower()
+        if cam_role not in ('entry', 'exit') or not matched_visitor:
+            return False
+
+        visitor_id = matched_visitor.get('id')
+        tref = job.get('track_ref')
+        hist = list(tref.get('history') or []) if tref else []
+        frame_h = float(job.get('frame_h') or 720.0)
+
+        has_motion = False
+        first_cy = 0.0
+        net_dy = 0.0
+        if len(hist) >= 4 and (hist[-1][0] - hist[0][0]) >= 0.25:
+            has_motion = True
+            first_cy = float(hist[0][2])
+            net_dy = float(hist[-1][2]) - first_cy
+
+        # 1. Corridor-facing cameras: a person walking UP-frame away from the camera in foreground is going the other way
+        if cam_id in ('staff', 'staff_exit') and has_motion and first_cy >= (0.35 * frame_h) and net_dy < (-0.035 * frame_h):
+            print(f"[PING-PONG SUPPRESSED] {visitor_id} on {cam_id} ({cam_role}): retreating net_dy={net_dy:.1f} from cy={first_cy:.1f}")
+            return True
+
+        # 2. Paired opposite-role temporal guard
+        opp_role = 'entry' if cam_role == 'exit' else 'exit'
+        opp_info = self.last_gate_role_event.get((visitor_id, opp_role))
+        opp_epoch = opp_info[0] if opp_info else 0.0
+        if not opp_epoch:
+            iso_cand = matched_visitor.get('last_in_time') if opp_role == 'entry' else matched_visitor.get('exit_time_iso')
+            if iso_cand:
+                try:
+                    opp_epoch = datetime.fromisoformat(str(iso_cand).split('+')[0]).timestamp()
+                except Exception:
+                    opp_epoch = 0.0
+
+        window_sec = 75.0 if cam_role == 'exit' else 45.0
+        if opp_epoch and 0.0 <= (now_epoch - opp_epoch) < window_sec:
+            genuine_deep_approach = (has_motion and first_cy < (0.32 * frame_h) and net_dy > (0.03 * frame_h))
+            if not genuine_deep_approach:
+                print(f"[PING-PONG SUPPRESSED] {visitor_id} on {cam_id} ({cam_role}) {now_epoch - opp_epoch:.1f}s after {opp_role}")
+                return True
+
+        return False
+
     def _resolve_matched_capture(self, job: dict, snap: dict, matched_visitor: dict, max_vis_sim: float, matched_blacklist, emb: np.ndarray, instant_gender: str, gender_conf: float, age: int):
         """Apply transit, sighting, attendance, hot-cache promotion, alert, and live track HUD update for a matched capture."""
         cam_id = job['camera_id']
@@ -2508,6 +2571,14 @@ class FaceTrackerEngine:
         det_score = float(snap.get('det_score', 0.0))
         quality_score = float(snap.get('quality_score', 0.0))
         visitor_id = matched_visitor['id']
+
+        if matched_blacklist is None and self._should_suppress_gate_pingpong(job, matched_visitor, now_epoch):
+            if track_ref is not None:
+                track_ref['matched_ever'] = True
+                track_ref['visitor_id'] = visitor_id
+                track_ref['is_blacklisted'] = False
+                track_ref['is_transit'] = False
+            return
         is_transit = False
         prev_cam_name = None
 
@@ -2755,16 +2826,21 @@ class FaceTrackerEngine:
                             query_gender=ig, gender_conf=gc, is_exit=is_exit_camera, org_id=cam_org
                         )
 
-                        # Secondary verification against anchor embeddings + clarity guard for 0.42-0.449
+                        # Secondary verification against anchor embeddings + stricter clarity guard for borderline 0.47-0.509
                         if mv is not None:
                             vis_embs = [ve for ve in mv.get('embeddings', [mv.get('embedding')]) if ve is not None]
                             if vis_embs:
                                 max_indiv = max(cosine_sim(emb, ve) for ve in vis_embs)
-                                min_crop_sim = 0.42 if mv.get('is_enrolled') else (0.52 if is_exit_camera else 0.50)
+                                if mv.get('is_ignored'):
+                                    min_crop_sim = 0.46
+                                elif mv.get('is_enrolled'):
+                                    min_crop_sim = 0.49 if is_exit_camera else 0.47
+                                else:
+                                    min_crop_sim = 0.52 if is_exit_camera else 0.50
                                 if max_indiv < min_crop_sim:
                                     mv, sim = None, 0.0
-                                elif mv.get('is_enrolled') and max_indiv < 0.45:
-                                    if snap.get('det_score', 0) < 0.60 or snap.get('quality_score', 0) < 22.0:
+                                elif mv.get('is_enrolled') and (not mv.get('is_ignored')) and max_indiv < 0.51:
+                                    if snap.get('det_score', 0) < 0.62 or snap.get('quality_score', 0) < 22.0:
                                         mv, sim = None, 0.0
 
                         # Exit non-enrolled guard: require active today & >=2 snapshots or high sim
@@ -2785,11 +2861,33 @@ class FaceTrackerEngine:
                             # Find closest runner-up across org slice once if needed on final miss
                             pass
 
+                    # Multi-frame consensus for borderline matches (0.47-0.539): avoid locking 1-frame evening glare
+                    if best_match is not None and (not best_match.get('is_ignored')) and (best_bl is None) and best_sim < 0.54:
+                        n_valid_snaps = sum(1 for k_i in range(s_idx, e_idx) if embs[k_i] is not None)
+                        if (not job.get('is_final')) and n_valid_snaps < 2:
+                            # Defer resolving until track accumulates a 2nd frame or closes
+                            best_match = None
+                        elif n_valid_snaps >= 2 and best_sim < 0.52:
+                            m_embs = [ve for ve in best_match.get('embeddings', [best_match.get('embedding')]) if ve is not None]
+                            if m_embs:
+                                agreeing = sum(
+                                    1 for k_i in range(s_idx, e_idx)
+                                    if embs[k_i] is not None and max(cosine_sim(embs[k_i], ve) for ve in m_embs) >= 0.45
+                                )
+                                if agreeing < 2:
+                                    best_match = None
+
                     if best_match is not None:
-                        self._resolve_matched_capture(
-                            job, best_snap, best_match, best_sim, best_bl, best_emb,
-                            best_gender[0], best_gender[1], best_gender[2]
-                        )
+                        if best_match.get('is_ignored'):
+                            if tref is not None:
+                                tref['matched_ever'] = True
+                                tref['visitor_id'] = best_match.get('id')
+                                tref['threat_name'] = 'Security Desk (Ignored)'
+                        else:
+                            self._resolve_matched_capture(
+                                job, best_snap, best_match, best_sim, best_bl, best_emb,
+                                best_gender[0], best_gender[1], best_gender[2]
+                            )
                     elif job.get('is_final') and (tref is None or not tref.get('unmatched_logged')):
                         # Pick highest-ranked snapshot in track, find runner-up similarity, and archive to unmatched_captures
                         top_snap = flat_snaps[s_idx]
@@ -3080,9 +3178,9 @@ class FaceTrackerEngine:
         self.unique_cache_by_id = {}
         self.locked_genders = set()
         try:
-            cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera, emp_code, name, department, designation, is_enrolled, COALESCE(org_id, "medanta"), restricted_cameras, COALESCE(shift_name, "General Shift"), COALESCE(shift_start, "09:00"), COALESCE(shift_end, "18:00"), COALESCE(early_threshold_mins, 30) FROM unique_visitors WHERE (photo_b64 IS NOT NULL AND photo_b64 != "") OR is_enrolled = 1 OR id LIKE "EMP-%"')
+            cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera, emp_code, name, department, designation, is_enrolled, COALESCE(org_id, "medanta"), restricted_cameras, COALESCE(shift_name, "General Shift"), COALESCE(shift_start, "09:00"), COALESCE(shift_end, "18:00"), COALESCE(early_threshold_mins, 30), COALESCE(is_ignored, 0) FROM unique_visitors WHERE (photo_b64 IS NOT NULL AND photo_b64 != "") OR is_enrolled = 1 OR id LIKE "EMP-%"')
         except Exception:
-            cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, 0, 0, NULL, "main", NULL, id, NULL, "General Staff", "Staff Member", 0, "medanta", "[]", "General Shift", "09:00", "18:00", 30 FROM unique_visitors')
+            cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, 0, 0, NULL, "main", NULL, id, NULL, "General Staff", "Staff Member", 0, "medanta", "[]", "General Shift", "09:00", "18:00", 30, 0 FROM unique_visitors')
         for r in cur.fetchall():
             vis_id = r[0]
             emb = np.array(json.loads(r[2]), dtype=np.float32) if r[2] else None
@@ -3177,6 +3275,7 @@ class FaceTrackerEngine:
                     'shift_start': r[19] if len(r) > 19 and r[19] else '09:00',
                     'shift_end': r[20] if len(r) > 20 and r[20] else '18:00',
                     'early_threshold_mins': int(r[21]) if len(r) > 21 and r[21] is not None else 30,
+                    'is_ignored': bool(r[22]) if len(r) > 22 and r[22] is not None else False,
                     'today_date': get_ist_date_str(),
                     'today_check_in': None,
                     'today_check_out': None,
@@ -3708,16 +3807,16 @@ class FaceTrackerEngine:
         if vis is None:
             return False
         if vis.get('is_enrolled'):
-            return sim >= 0.52
+            return sim >= 0.55
         return sim >= max(0.56, threshold)
 
     def _match_from_sims(self, sims: np.ndarray, idx_list: list, threshold: float = 0.55, recent_threshold: float = 0.50, recent_seconds: float = 900.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, org_id: str = None):
-        """Evaluate similarity scores against enrolled priority, exit, recent-corridor, and historical rules."""
+        """Evaluate similarity scores against enrolled priority, exit, recent-corridor, and historical rules with ambiguity margin."""
         if sims is None or len(sims) == 0 or len(idx_list) == 0:
             return None, 0.0
 
         now_epoch = time.time()
-        k = min(30, len(sims))
+        k = min(40, len(sims))
         if len(sims) > k:
             part_idx = np.argpartition(sims, -k)[-k:]
             top_k_indices = part_idx[np.argsort(sims[part_idx])[::-1]]
@@ -3726,13 +3825,42 @@ class FaceTrackerEngine:
         if len(top_k_indices) == 0 or sims[top_k_indices[0]] < 0.0:
             return None, 0.0
 
-        # TIER 1: ENROLLED HOSPITAL STAFF PRIORITY
+        # Track best similarity per distinct candidate ID across top-k rows (for Top-1 vs Top-2 margin check)
+        best_any_by_id = {}
+        for idx in top_k_indices:
+            s_val = float(sims[idx])
+            if s_val < 0.35:
+                break
+            v_cand = idx_list[idx]
+            if org_id and org_id != 'all' and not self.is_org_match(org_id, v_cand.get('org_id')):
+                continue
+            vid_key = v_cand.get('id')
+            if vid_key and (vid_key not in best_any_by_id or s_val > best_any_by_id[vid_key][0]):
+                best_any_by_id[vid_key] = (s_val, v_cand)
+
+        def _passes_distinct_margin(chosen_vis: dict, chosen_sim: float, min_gap: float = 0.04, high_conf_bypass: float = 0.56) -> bool:
+            if chosen_vis is None:
+                return False
+            if chosen_vis.get('is_ignored') or chosen_sim >= high_conf_bypass:
+                return True
+            chosen_id = chosen_vis.get('id')
+            runner_up_sim = 0.0
+            for cid, (csim, cvis) in best_any_by_id.items():
+                if cid == chosen_id or cvis.get('is_ignored'):
+                    continue
+                if csim > runner_up_sim:
+                    runner_up_sim = csim
+            if runner_up_sim > 0.0 and (chosen_sim - runner_up_sim) < min_gap:
+                return False
+            return True
+
+        # TIER 1: ENROLLED HOSPITAL STAFF PRIORITY (stricter bar for 16k gallery; allow 0.46 for ignored counter guards)
         best_enrolled_vis = None
         best_enrolled_sim = 0.0
-        enr_threshold = 0.42
+        enr_threshold = 0.50 if is_exit else 0.48
         for idx in top_k_indices:
             sim = float(sims[idx])
-            if sim < 0.0:
+            if sim < 0.46:
                 break
             vis = idx_list[idx]
             if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
@@ -3741,14 +3869,17 @@ class FaceTrackerEngine:
                 continue
             cand_gender = vis.get('gender')
             if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
-                if sim < 0.48 and (gender_conf > 0.92 or (sim < 0.45 and gender_conf > 0.85)):
+                if sim < 0.52 and (gender_conf > 0.90 or (sim < 0.50 and gender_conf > 0.82)):
                     continue
-            if sim >= enr_threshold and sim > best_enrolled_sim:
+            req_thr = 0.46 if vis.get('is_ignored') else enr_threshold
+            if sim >= req_thr and sim > best_enrolled_sim:
                 best_enrolled_vis = vis
                 best_enrolled_sim = sim
 
         if best_enrolled_vis is not None:
-            return best_enrolled_vis, best_enrolled_sim
+            if _passes_distinct_margin(best_enrolled_vis, best_enrolled_sim, min_gap=0.04, high_conf_bypass=0.56):
+                return best_enrolled_vis, best_enrolled_sim
+            return None, 0.0
 
         # EXIT CAMERA: auto-enrolled visitor match at >= 0.56
         if is_exit:
@@ -3762,7 +3893,8 @@ class FaceTrackerEngine:
                 cand_gender = vis.get('gender')
                 if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
                     continue
-                return vis, sim
+                if _passes_distinct_margin(vis, sim, min_gap=0.035, high_conf_bypass=0.60):
+                    return vis, sim
             return None, 0.0
 
         # TIER 2A: Temporal Corridor Priority
@@ -3777,7 +3909,8 @@ class FaceTrackerEngine:
             if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
                 continue
             if (now_epoch - vis.get('last_seen_epoch', 0)) <= recent_seconds:
-                return vis, sim
+                if _passes_distinct_margin(vis, sim, min_gap=0.035, high_conf_bypass=0.56):
+                    return vis, sim
 
         # TIER 2B: General Historical Gallery Match
         for idx in top_k_indices:
@@ -3790,7 +3923,8 @@ class FaceTrackerEngine:
             cand_gender = vis.get('gender')
             if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
                 continue
-            return vis, sim
+            if _passes_distinct_margin(vis, sim, min_gap=0.035, high_conf_bypass=0.58):
+                return vis, sim
 
         return None, 0.0
 
@@ -4011,6 +4145,7 @@ class FaceTrackerEngine:
         # Does NOT overwrite existing check-in time or clear the last check-out time.
         # -------------------------------------------------------------
         if crole == 'entry':
+            self.last_gate_role_event[(employee_id, 'entry')] = (now_ep, camera_id, timestamp_iso)
             is_reentry = False
             if v:
                 # Check-in time is ONLY set from the FIRST entry passage of the day
@@ -4114,6 +4249,7 @@ class FaceTrackerEngine:
         # Does NOT set check-in time (check-in comes only from entry camera).
         # -------------------------------------------------------------
         if crole == 'exit':
+            self.last_gate_role_event[(employee_id, 'exit')] = (now_ep, camera_id, timestamp_iso)
             is_shiftless = self.is_shiftless_org(emp_org)
             exit_status = 'checked_out' if is_shiftless else 'in_hospital'
             if v:
@@ -5388,7 +5524,7 @@ class FaceTrackerEngine:
             if cache_ready:
                 org_members = [
                     v for v in self.unique_cache
-                    if not org_id or org_id == 'all' or self.is_org_match(org_id, v.get('org_id'))
+                    if (not v.get('is_ignored')) and (not org_id or org_id == 'all' or self.is_org_match(org_id, v.get('org_id')))
                 ]
             else:
                 org_members = []
@@ -5435,7 +5571,7 @@ class FaceTrackerEngine:
                        COALESCE(u.early_threshold_mins, 30)
                 FROM unique_visitors u
                 LEFT JOIN daily_attendance da ON da.employee_id = u.id AND da.date = ?
-                WHERE {org_clause}
+                WHERE {org_clause} AND COALESCE(u.is_ignored, 0) = 0
                 ORDER BY u.name ASC
             """, (primary_date,))
             rows = cur.fetchall()
@@ -5813,7 +5949,7 @@ class FaceTrackerEngine:
         # Auto-seeder permanently disabled
         return
 
-    def enroll_employee(self, name: str, employee_id: str = None, department: str = 'Staff', designation: str = 'Staff Member', photo_b64: str = None, photos_b64: list = None, existing_id: str = None, org_id: str = None, shift_name: str = 'General Shift', shift_start: str = '09:00', shift_end: str = '18:00', early_threshold_mins: int = 30):
+    def enroll_employee(self, name: str, employee_id: str = None, department: str = 'Staff', designation: str = 'Staff Member', photo_b64: str = None, photos_b64: list = None, existing_id: str = None, org_id: str = None, shift_name: str = 'General Shift', shift_start: str = '09:00', shift_end: str = '18:00', early_threshold_mins: int = 30, is_ignored: bool = False):
         if not org_id:
             org_id = self.get_active_org()
         shift_name = shift_name or 'General Shift'
@@ -5917,6 +6053,7 @@ class FaceTrackerEngine:
                 prof['shift_start'] = shift_start
                 prof['shift_end'] = shift_end
                 prof['early_threshold_mins'] = early_threshold_mins
+                prof['is_ignored'] = bool(is_ignored)
                 if primary_photo:
                     prof['photo_b64'] = primary_photo
                     prof['crops'] = crops
@@ -5935,6 +6072,7 @@ class FaceTrackerEngine:
                     'shift_start': shift_start,
                     'shift_end': shift_end,
                     'early_threshold_mins': early_threshold_mins,
+                    'is_ignored': bool(is_ignored),
                     'gender': 'male',
                     'gender_locked': True,
                     'age': 35,
@@ -5961,8 +6099,8 @@ class FaceTrackerEngine:
                 INSERT INTO unique_visitors (
                     id, emp_code, name, department, designation, is_enrolled, gender, gender_confidence, age,
                     embedding_json, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, gender_locked, enrollment_date, total_sightings, org_id,
-                    shift_name, shift_start, shift_end, early_threshold_mins
-                ) VALUES (?, ?, ?, ?, ?, 1, 'male', 0.95, 35, ?, ?, ?, NULL, NULL, NULL, 0, 1, ?, 0, ?, ?, ?, ?, ?)
+                    shift_name, shift_start, shift_end, early_threshold_mins, is_ignored
+                ) VALUES (?, ?, ?, ?, ?, 1, 'male', 0.95, 35, ?, ?, ?, NULL, NULL, NULL, 0, 1, ?, 0, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     department = excluded.department,
@@ -5976,8 +6114,9 @@ class FaceTrackerEngine:
                     shift_name = excluded.shift_name,
                     shift_start = excluded.shift_start,
                     shift_end = excluded.shift_end,
-                    early_threshold_mins = excluded.early_threshold_mins
-            """, (target_id, target_id, target_name, department, designation, emb_json, primary_photo, crops_json, now_iso, org_id, shift_name, shift_start, shift_end, early_threshold_mins))
+                    early_threshold_mins = excluded.early_threshold_mins,
+                    is_ignored = excluded.is_ignored
+            """, (target_id, target_id, target_name, department, designation, emb_json, primary_photo, crops_json, now_iso, org_id, shift_name, shift_start, shift_end, early_threshold_mins, 1 if is_ignored else 0))
         ])
 
         clean_prof = {k: v for k, v in prof.items() if k not in ('embedding', 'embeddings')}
@@ -7288,13 +7427,13 @@ class FaceTrackerEngine:
         # 1. Total Personnel registered in the system (fast in-memory count avoids 400MB table scan)
         with self.matrix_lock:
             if org_id and org_id != 'all':
-                org_members = [v for v in self.unique_cache if self.is_org_match(org_id, v.get('org_id'))]
+                org_members = [v for v in self.unique_cache if (not v.get('is_ignored')) and self.is_org_match(org_id, v.get('org_id'))]
             else:
-                org_members = list(self.unique_cache)
+                org_members = [v for v in self.unique_cache if not v.get('is_ignored')]
         if org_members or len(self.unique_cache) > 0:
             total_personnel = len(org_members)
         else:
-            cur.execute(f"SELECT COUNT(*) FROM unique_visitors WHERE {org_uv}")
+            cur.execute(f"SELECT COUNT(*) FROM unique_visitors WHERE {org_uv} AND COALESCE(is_ignored, 0) = 0")
             total_personnel = cur.fetchone()[0] or 0
 
         target_date_sql_da = target_date_sql.replace("date = ", "da.date = ").replace("date >= ", "da.date >= ")
@@ -8101,6 +8240,7 @@ class FaceTrackerEngine:
                 'previous_camera': r[11] if len(r) > 11 else None,
                 'previous_camera_name': r[12] if len(r) > 12 else None,
                 'is_blacklisted': bool(r[4]),
+                'is_ignored': bool(v_mem.get('is_ignored')),
                 'blacklist_reason': r[5],
                 'photo_b64': r[6],
                 'crops': crops,
@@ -8491,6 +8631,7 @@ class FaceTrackerEngine:
                 'location': location,
                 'previous_camera': v.get('previous_camera'),
                 'is_blacklisted': bool(v.get('is_blacklisted') or str(vis_id).lower() in wl_ids),
+                'is_ignored': bool(v.get('is_ignored')),
                 'blacklist_reason': v.get('blacklist_reason'),
                 'photo_b64': v.get('photo_b64'),
                 'crops': crops,
@@ -9259,10 +9400,11 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             s_start = body.get('shift_start') or '09:00'
             s_end = body.get('shift_end') or '18:00'
             e_thresh = int(body.get('early_threshold_mins') or 30)
+            is_ign = bool(body.get('is_ignored', False))
             prof = tracker.enroll_employee(
                 name=name, employee_id=emp_id, department=dept, designation=desig,
                 photo_b64=photo, photos_b64=photos, existing_id=exist_id, org_id=org_id,
-                shift_name=s_name, shift_start=s_start, shift_end=s_end, early_threshold_mins=e_thresh
+                shift_name=s_name, shift_start=s_start, shift_end=s_end, early_threshold_mins=e_thresh, is_ignored=is_ign
             )
             return self.send_json(200, {'success': True, 'employee': prof, 'employees': tracker.get_recent_visitors(limit=100, org_id=org_id)})
 
@@ -9304,6 +9446,8 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
                 prof['shift_end'] = body.get('shift_end') or '18:00'
             if 'early_threshold_mins' in body:
                 prof['early_threshold_mins'] = int(body.get('early_threshold_mins') or 30)
+            if 'is_ignored' in body:
+                prof['is_ignored'] = bool(body.get('is_ignored'))
             if restr_cams is not None:
                 if isinstance(restr_cams, str):
                     try:
@@ -9332,7 +9476,7 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-            tracker.async_db_execute("UPDATE unique_visitors SET name = ?, department = ?, designation = ?, restricted_cameras = ?, shift_name = ?, shift_start = ?, shift_end = ?, early_threshold_mins = ?, is_enrolled = 1 WHERE id = ?", (prof.get('name'), prof.get('department'), prof.get('designation'), restr_json, prof.get('shift_name', 'General Shift'), prof.get('shift_start', '09:00'), prof.get('shift_end', '18:00'), prof.get('early_threshold_mins', 30), emp_id))
+            tracker.async_db_execute("UPDATE unique_visitors SET name = ?, department = ?, designation = ?, restricted_cameras = ?, shift_name = ?, shift_start = ?, shift_end = ?, early_threshold_mins = ?, is_ignored = ?, is_enrolled = 1 WHERE id = ?", (prof.get('name'), prof.get('department'), prof.get('designation'), restr_json, prof.get('shift_name', 'General Shift'), prof.get('shift_start', '09:00'), prof.get('shift_end', '18:00'), prof.get('early_threshold_mins', 30), 1 if prof.get('is_ignored') else 0, emp_id))
             return self.send_json(200, {'success': True, 'employee': prof, 'employees': tracker.get_recent_visitors(limit=100)})
 
         if path in ('/api/zone-intrusions/acknowledge', '/api/employees/zone-intrusions/acknowledge'):
