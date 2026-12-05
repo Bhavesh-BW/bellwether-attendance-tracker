@@ -82,7 +82,7 @@ def get_ist_str(fmt="%I:%M:%S %p IST"):
     return datetime.now(IST).strftime(fmt)
 
 import cv2
-cv2.setNumThreads(4)
+cv2.setNumThreads(2)
 import numpy as np
 
 # ── Paths & Configuration ───────────────────────────────────────────────────
@@ -570,7 +570,9 @@ class CameraStreamPipeline:
         self.hud_version = 0
 
         det_path = str(MODELS / 'face_detection_yunet_2023mar.onnx')
-        self.detector = cv2.FaceDetectorYN_create(det_path, '', (1280, 720), 0.42, 0.3, 1000) if os.path.exists(det_path) else None
+        self.detector = None if getattr(self.engine, 'scrfd_sess', None) is not None else (
+            cv2.FaceDetectorYN_create(det_path, '', (1280, 720), 0.42, 0.3, 1000) if os.path.exists(det_path) else None
+        )
 
         # Start capture and processing threads for this camera
         self.capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
@@ -806,29 +808,33 @@ class CameraStreamPipeline:
         cv2.putText(frame, "[STANDBY RELAY]", (1100, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (50, 160, 240), 2)
         return frame
 
-    def _probe_stream_size(self) -> tuple[int, int]:
-        """Probe native stream dimensions (capped at 1920x1080) so high-res feeds aren't crushed to 720p."""
+    def _probe_stream_size(self) -> tuple[int, int, str]:
+        """Probe and cache stream dimensions + codec (capped at 1920x1080) without repeated ffprobe storms."""
+        cached = getattr(self, '_probed_stream_meta', None)
+        if cached is not None:
+            return cached
         ffprobe_bin = shutil.which('ffprobe') or (str(Path(FFMPEG_BIN).with_name('ffprobe.exe')) if FFMPEG_BIN and os.name == 'nt' else None)
         if ffprobe_bin and os.path.exists(ffprobe_bin):
             try:
                 res = subprocess.run(
                     [
                         ffprobe_bin, "-v", "error", "-rtsp_transport", "tcp",
-                        "-select_streams", "v:0", "-show_entries", "stream=width,height",
-                        "-of", "csv=s=x:p=0", self.rtsp_url
+                        "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height",
+                        "-of", "csv=p=0", self.rtsp_url
                     ],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
                 )
                 txt = res.stdout.decode('utf-8', 'ignore').strip().splitlines()
-                if txt and 'x' in txt[0]:
-                    sw, sh = [int(v) for v in txt[0].split('x')[:2]]
-                    if sw >= 1600 and sh >= 900:
-                        return (1920, 1080)
-                    if sw > 0 and sh > 0:
-                        return (1280, 720)
+                if txt and ',' in txt[0]:
+                    parts = [p.strip() for p in txt[0].split(',')]
+                    codec = parts[0].lower()
+                    sw, sh = int(parts[1]), int(parts[2])
+                    dim = (1920, 1080) if (sw >= 1600 and sh >= 900) else (1280, 720)
+                    self._probed_stream_meta = (dim[0], dim[1], codec)
+                    return self._probed_stream_meta
             except Exception:
                 pass
-        return (1280, 720)
+        return (1280, 720, 'unknown')
 
     def _capture_loop(self):
         t0 = time.time()
@@ -839,12 +845,13 @@ class CameraStreamPipeline:
 
             # High-Speed Native FFmpeg Frame Grabber for RTSP Streams
             if is_rtsp and FFMPEG_BIN:
-                cap_w, cap_h = self._probe_stream_size()
-                use_cuda = FFMPEG_CUDA_HWACCEL
+                cap_w, cap_h, codec_name = self._probe_stream_size()
+                use_cuda = FFMPEG_CUDA_HWACCEL and (codec_name in ('h264', 'hevc', 'unknown'))
                 for attempt in range(2):
-                    cmd = [FFMPEG_BIN]
+                    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error"]
+                    cuvid_dec = "hevc_cuvid" if codec_name == "hevc" else "h264_cuvid"
                     if use_cuda:
-                        cmd.extend(["-hwaccel", "cuda"])
+                        cmd.extend(["-c:v", cuvid_dec, "-resize", f"{cap_w}x{cap_h}"])
                     cmd.extend([
                         "-rtsp_transport", "tcp",
                         "-timeout", "8000000",
@@ -857,11 +864,10 @@ class CameraStreamPipeline:
                         "-i", self.rtsp_url,
                         "-f", "rawvideo",
                         "-pix_fmt", "bgr24",
-                        "-s", f"{cap_w}x{cap_h}",
-                        "-r", "25",
-                        "-an", "-sn",
-                        "pipe:1"
                     ])
+                    if not use_cuda:
+                        cmd.extend(["-s", f"{cap_w}x{cap_h}"])
+                    cmd.extend(["-r", "25", "-an", "-sn", "pipe:1"])
                     proc = None
                     got_any_frame = False
                     try:
@@ -899,6 +905,7 @@ class CameraStreamPipeline:
                                 break
 
                             got_any_frame = True
+                            self._offline_streak = 0
                             frame = np.frombuffer(b''.join(chunks), dtype=np.uint8).reshape((cap_h, cap_w, 3))
                             with self.lock:
                                 self.is_rtsp_connected = True
@@ -939,7 +946,9 @@ class CameraStreamPipeline:
                         self._offline_frame_set = True
                         self._frame_seq = getattr(self, '_frame_seq', 0) + 1
                         self.lock.notify_all()
-                time.sleep(4.0)
+                streak = min(3, getattr(self, '_offline_streak', 0) + 1)
+                self._offline_streak = streak
+                time.sleep(min(30.0, 4.0 * (2 ** (streak - 1))))
                 continue
 
             # Fallback path for local video files or webcams
@@ -1047,10 +1056,21 @@ class CameraStreamPipeline:
         now_iso = get_ist_iso()
         now_epoch = time.time()
 
-        # Real-time DNN face detector on dedicated per-camera detector (every frame)
-        faces = self.engine._detect_faces(frame, detector=getattr(self, 'detector', None))
+        # Adaptive idle-smart face detection: full-rate when people/tracks present; 6.7 FPS when corridor empty
+        has_active_face = bool(self.active_tracks) or ((now - getattr(self, '_last_face_seen_ts', 0.0)) < 2.0)
+        if has_active_face or (now - getattr(self, '_last_det_ts', 0.0)) >= 0.15 or getattr(self, '_cached_faces', None) is None:
+            faces = self.engine._detect_faces(frame, detector=getattr(self, 'detector', None))
+            self._cached_faces = faces
+            self._last_det_ts = now
+            if len(faces) > 0:
+                self._last_face_seen_ts = now
+        else:
+            faces = getattr(self, '_cached_faces', [])
 
-        annotated = frame.copy()
+        now_pub = time.monotonic()
+        need_mjpeg = (now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0
+        need_hud = need_mjpeg or (os.environ.get('ENABLE_MEDIAMTX_HUD_PUSH', '0') == '1') or (self.latest_annotated is None)
+        annotated = frame.copy() if need_hud else None
 
         matched_track_ids = set()
 
@@ -1293,9 +1313,9 @@ class CameraStreamPipeline:
                     except queue.Full:
                         pass
 
-        # Render Bounding Boxes & HUD from Active Tracks (smooth persistent follow-up)
+        # Render Bounding Boxes & HUD from Active Tracks (boxes always emitted for WebRTC; pixels drawn only when HUD/MJPEG viewed)
         current_hud_boxes = []
-        h_ann, w_ann = annotated.shape[:2]
+        h_ann, w_ann = frame.shape[:2]
         for tid, trk in self.active_tracks.items():
             if trk.get('missed', 0) > 1:
                 continue
@@ -1367,26 +1387,25 @@ class CameraStreamPipeline:
                 tag = f"{t_vid} | ON DUTY"
                 tag_bg = (30, 90, 160)
 
-            # Box & Corner Brackets
-            cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), color, 2)
-            d_len = max(8, int(min(bw, bh) * 0.22))
-            cv2.line(annotated, (bx, by), (bx + d_len, by), color, 3)
-            cv2.line(annotated, (bx, by), (bx, by + d_len), color, 3)
-            cv2.line(annotated, (bx + bw, by), (bx + bw - d_len, by), color, 3)
-            cv2.line(annotated, (bx + bw, by), (bx + bw, by + d_len), color, 3)
-            cv2.line(annotated, (bx, by + bh), (bx + d_len, by + bh), color, 3)
-            cv2.line(annotated, (bx, by + bh), (bx, by + bh - d_len), color, 3)
-            cv2.line(annotated, (bx + bw, by + bh), (bx + bw - d_len, by + bh), color, 3)
-            cv2.line(annotated, (bx + bw, by + bh), (bx + bw, by + bh - d_len), color, 3)
+            if annotated is not None:
+                cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), color, 2)
+                d_len = max(8, int(min(bw, bh) * 0.22))
+                cv2.line(annotated, (bx, by), (bx + d_len, by), color, 3)
+                cv2.line(annotated, (bx, by), (bx, by + d_len), color, 3)
+                cv2.line(annotated, (bx + bw, by), (bx + bw - d_len, by), color, 3)
+                cv2.line(annotated, (bx + bw, by), (bx + bw, by + d_len), color, 3)
+                cv2.line(annotated, (bx, by + bh), (bx + d_len, by + bh), color, 3)
+                cv2.line(annotated, (bx, by + bh), (bx, by + bh - d_len), color, 3)
+                cv2.line(annotated, (bx + bw, by + bh), (bx + bw - d_len, by + bh), color, 3)
+                cv2.line(annotated, (bx + bw, by + bh), (bx + bw, by + bh - d_len), color, 3)
 
-            # Tag Header Pill
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            font_scale = 0.44
-            thickness = 1
-            (tw, th), baseline = cv2.getTextSize(tag, font, font_scale, thickness)
-            tag_y = max(by - 8, th + 8)
-            cv2.rectangle(annotated, (bx, tag_y - th - 5), (bx + tw + 10, tag_y + 3), tag_bg, -1)
-            cv2.putText(annotated, tag, (bx + 5, tag_y - 2), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                font_scale = 0.44
+                thickness = 1
+                (tw, th), baseline = cv2.getTextSize(tag, font, font_scale, thickness)
+                tag_y = max(by - 8, th + 8)
+                cv2.rectangle(annotated, (bx, tag_y - th - 5), (bx + tw + 10, tag_y + 3), tag_bg, -1)
+                cv2.putText(annotated, tag, (bx + 5, tag_y - 2), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
 
             # Record normalized bounding box for client-side WebRTC overlay
             current_hud_boxes.append({
@@ -1407,28 +1426,25 @@ class CameraStreamPipeline:
             self.hud_boxes = current_hud_boxes
             self.hud_version = getattr(self, 'hud_version', 0) + 1
 
-        # Ultra-smooth web delivery: downscale to 720p (1280x720) for 65%+ bandwidth drop and instant browser decode
-        h_ann, w_ann = annotated.shape[:2]
-        if w_ann > 1280 or h_ann > 720:
-            display_frame = cv2.resize(annotated, (1280, 720), interpolation=cv2.INTER_LINEAR)
-        else:
-            display_frame = annotated
+        display_frame = None
+        if annotated is not None:
+            if w_ann > 1280 or h_ann > 720:
+                display_frame = cv2.resize(annotated, (1280, 720), interpolation=cv2.INTER_LINEAR)
+            else:
+                display_frame = annotated
 
-        # HUD ON now uses synchronous frame-locked MJPEG (/api/stream/feed), so avoid
-        # running heavy H.264 ffmpeg encoders unless explicitly opted in.
-        if os.environ.get('ENABLE_MEDIAMTX_HUD_PUSH', '0') == '1':
-            self._push_annotated_to_mediamtx(display_frame)
+            if os.environ.get('ENABLE_MEDIAMTX_HUD_PUSH', '0') == '1':
+                self._push_annotated_to_mediamtx(display_frame)
 
-        now_pub = time.monotonic()
-        need_jpeg = (now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0
         jpeg_bytes = None
-        if need_jpeg:
+        if need_mjpeg and display_frame is not None:
             ok, jpeg = cv2.imencode('.jpg', display_frame, [cv2.IMWRITE_JPEG_QUALITY, 62])
             if ok:
                 jpeg_bytes = jpeg.tobytes()
 
         with self.lock:
-            self.latest_annotated = display_frame
+            if display_frame is not None:
+                self.latest_annotated = display_frame
             if jpeg_bytes is not None:
                 self.latest_jpeg = jpeg_bytes
             self.sequence += 1
@@ -1529,6 +1545,28 @@ class FaceTrackerEngine:
 
         self.detector = cv2.FaceDetectorYN_create(det_path, '', (1280, 720), 0.42, 0.3, 1000)
         self.recognizer = cv2.FaceRecognizerSF_create(rec_path, '')
+
+        self.scrfd_sess = None
+        self.scrfd_input_name = None
+        self.scrfd_output_names = []
+        self._scrfd_anchors = {}
+        scrfd_path = str(MODELS / 'det_500m.onnx')
+        if os.path.exists(scrfd_path):
+            try:
+                import onnxruntime as ort
+                avail = ort.get_available_providers()
+                providers = [p for p in ('CUDAExecutionProvider', 'CPUExecutionProvider') if p in avail] or ['CPUExecutionProvider']
+                ort_opts_d = ort.SessionOptions()
+                ort_opts_d.log_severity_level = 3
+                self.scrfd_sess = ort.InferenceSession(scrfd_path, sess_options=ort_opts_d, providers=providers)
+                self.scrfd_input_name = self.scrfd_sess.get_inputs()[0].name
+                self.scrfd_output_names = [o.name for o in self.scrfd_sess.get_outputs()]
+                for wh in ((544, 960), (736, 1280)):
+                    self.scrfd_sess.run(self.scrfd_output_names, {self.scrfd_input_name: np.zeros((1, 3, wh[0], wh[1]), dtype=np.float32)})
+                print(f"SCRFD Face Detector (det_500m.onnx) loaded into ONNX Runtime on [{self.scrfd_sess.get_providers()[0]}]!", flush=True)
+            except Exception as e:
+                print("Failed to load SCRFD det_500m.onnx, keeping CPU YuNet:", e)
+                self.scrfd_sess = None
         
         self.arcface_sess = None
         if os.path.exists(arcface_path):
@@ -1538,13 +1576,7 @@ class FaceTrackerEngine:
                 cuda_dev = int(os.environ.get('CUDA_DEVICE_ID', '0'))
                 providers = []
                 if 'CUDAExecutionProvider' in avail:
-                    providers.append(('CUDAExecutionProvider', {
-                        'device_id': cuda_dev,
-                        'arena_extend_strategy': 'kNextPowerOfTwo',
-                        'gpu_mem_limit': 4 * 1024 * 1024 * 1024,
-                        'cudnn_conv_algo_search': 'DEFAULT',
-                        'do_copy_in_default_stream': True
-                    }))
+                    providers.append('CUDAExecutionProvider')
                 providers.append('CPUExecutionProvider')
                 ort_opts = ort.SessionOptions()
                 ort_opts.log_severity_level = 3
@@ -1569,13 +1601,7 @@ class FaceTrackerEngine:
                 cuda_dev = int(os.environ.get('CUDA_DEVICE_ID', '0'))
                 providers = []
                 if 'CUDAExecutionProvider' in avail:
-                    providers.append(('CUDAExecutionProvider', {
-                        'device_id': cuda_dev,
-                        'arena_extend_strategy': 'kNextPowerOfTwo',
-                        'gpu_mem_limit': 2 * 1024 * 1024 * 1024,
-                        'cudnn_conv_algo_search': 'DEFAULT',
-                        'do_copy_in_default_stream': True
-                    }))
+                    providers.append('CUDAExecutionProvider')
                 providers.append('CPUExecutionProvider')
                 ort_opts_g = ort.SessionOptions()
                 ort_opts_g.log_severity_level = 3
@@ -1813,7 +1839,104 @@ class FaceTrackerEngine:
         except Exception:
             return str(time_str)
 
+    def _scrfd_detect(self, frame: np.ndarray, raw_thresh: float = 0.28):
+        """Run InsightFace SCRFD (det_500m.onnx) on GPU ONNXRuntime, returning Nx15 rows matching FaceDetectorYN."""
+        h, w = frame.shape[:2]
+        if w >= 1600 and w > h:
+            target_w, target_h = 1280, 720
+        elif w >= h:
+            target_w, target_h = 960, 540
+        else:
+            target_w, target_h = 640, 640
+
+        tw = ((target_w + 31) // 32) * 32
+        th = ((target_h + 31) // 32) * 32
+        small = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        if th > target_h or tw > target_w:
+            inp_img = cv2.copyMakeBorder(small, 0, th - target_h, 0, tw - target_w, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        else:
+            inp_img = small
+
+        blob = cv2.dnn.blobFromImage(inp_img, 1.0 / 128.0, (tw, th), (127.5, 127.5, 127.5), swapRB=True)
+        with getattr(self, 'detector_lock', self.inference_lock):
+            outs = self.scrfd_sess.run(self.scrfd_output_names, {self.scrfd_input_name: blob})
+
+        strides = (8, 16, 32)
+        fmc = 3
+        scores_list, bboxes_list, kpss_list = [], [], []
+        for idx, stride in enumerate(strides):
+            scores = outs[idx].reshape(-1)
+            pos_inds = np.where(scores >= raw_thresh)[0]
+            if pos_inds.size == 0:
+                continue
+
+            cache_key = (th, tw, stride)
+            anchor_centers = self._scrfd_anchors.get(cache_key)
+            if anchor_centers is None:
+                fh, fw = th // stride, tw // stride
+                centers = np.stack(np.mgrid[:fh, :fw][::-1], axis=-1).astype(np.float32) * float(stride)
+                centers = centers.reshape(-1, 2)
+                anchor_centers = np.stack([centers, centers], axis=1).reshape(-1, 2)
+                self._scrfd_anchors[cache_key] = anchor_centers
+
+            ac = anchor_centers[pos_inds]
+            bbox_preds = outs[idx + fmc][pos_inds] * float(stride)
+            kps_preds = outs[idx + fmc * 2][pos_inds] * float(stride)
+
+            x1 = ac[:, 0] - bbox_preds[:, 0]
+            y1 = ac[:, 1] - bbox_preds[:, 1]
+            x2 = ac[:, 0] + bbox_preds[:, 2]
+            y2 = ac[:, 1] + bbox_preds[:, 3]
+            bboxes = np.stack([x1, y1, x2, y2], axis=-1)
+
+            kps = np.empty((pos_inds.size, 10), dtype=np.float32)
+            for k in range(5):
+                kps[:, 2 * k] = ac[:, 0] + kps_preds[:, 2 * k]
+                kps[:, 2 * k + 1] = ac[:, 1] + kps_preds[:, 2 * k + 1]
+
+            scores_list.append(scores[pos_inds])
+            bboxes_list.append(bboxes)
+            kpss_list.append(kps)
+
+        if not scores_list:
+            return []
+
+        all_scores = np.concatenate(scores_list, axis=0)
+        all_bboxes = np.concatenate(bboxes_list, axis=0)
+        all_kpss = np.concatenate(kpss_list, axis=0)
+
+        nms_boxes = np.column_stack([
+            all_bboxes[:, 0],
+            all_bboxes[:, 1],
+            np.maximum(1.0, all_bboxes[:, 2] - all_bboxes[:, 0]),
+            np.maximum(1.0, all_bboxes[:, 3] - all_bboxes[:, 1])
+        ]).tolist()
+        keep = cv2.dnn.NMSBoxes(nms_boxes, all_scores.tolist(), raw_thresh, 0.40)
+        if keep is None or len(keep) == 0:
+            return []
+        keep_idx = np.asarray(keep, dtype=np.int32).reshape(-1)
+
+        scale_x = w / float(target_w)
+        scale_y = h / float(target_h)
+        rows = np.zeros((keep_idx.size, 15), dtype=np.float32)
+        for out_i, k_i in enumerate(keep_idx):
+            bx1 = max(0.0, float(all_bboxes[k_i, 0]) * scale_x)
+            by1 = max(0.0, float(all_bboxes[k_i, 1]) * scale_y)
+            bx2 = min(float(w), float(all_bboxes[k_i, 2]) * scale_x)
+            by2 = min(float(h), float(all_bboxes[k_i, 3]) * scale_y)
+            rows[out_i, 0] = bx1
+            rows[out_i, 1] = by1
+            rows[out_i, 2] = max(1.0, bx2 - bx1)
+            rows[out_i, 3] = max(1.0, by2 - by1)
+            for p_idx in range(5):
+                rows[out_i, 4 + 2 * p_idx] = float(all_kpss[k_i, 2 * p_idx]) * scale_x
+                rows[out_i, 5 + 2 * p_idx] = float(all_kpss[k_i, 2 * p_idx + 1]) * scale_y
+            rows[out_i, 14] = min(0.99, float(all_scores[k_i]) * 1.35)
+        return rows
+
     def _detect_faces(self, frame: np.ndarray, detector=None):
+        if self.scrfd_sess is not None:
+            return self._scrfd_detect(frame, raw_thresh=0.28)
         h, w = frame.shape[:2]
         # Use 1280x720 detection grid on 1080p+ frames so corridor faces keep sharp landmarks; 960x540 on 720p frames
         target_w, target_h = (1280, 720) if w >= 1600 else (960, 540)
