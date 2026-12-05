@@ -102,7 +102,7 @@ const getNDaysAgoStr = (n) => {
   return `${y}-${m}-${day}`;
 };
 
-export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDelete, onBlacklist, onEmployeeUpdated }) {
+export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDelete, onBlacklist, onEmployeeUpdated, orgId }) {
   const [journey, setJourney] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -498,7 +498,10 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
         ? journey.today_duration_str
         : (dailyRec?.duration_str || (dailyRec?.duration_minutes ? `${dailyRec.duration_minutes}m` : null));
 
-      const isOngoing = dStr === todayStr && (journey?.today_status === 'IN HOSPITAL' || !dailyRec?.is_checkout_verified);
+      const lastCp = cpsWithTransit[cpsWithTransit.length - 1];
+      const lastIsOut = lastCp?.event_type === 'OUT' || journey?.today_status === 'CHECKED OUT' || dailyRec?.status === 'Checked Out';
+      const isOngoing = dStr === todayStr && !dailyRec?.is_checkout_verified && !lastIsOut;
+      const dayStatus = isOngoing ? 'On Duty' : (dStr === todayStr && lastIsOut && !dailyRec?.is_checkout_verified ? 'Checked Out' : 'Completed');
 
       return {
         date: dStr,
@@ -510,7 +513,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
         outCount: outVal,
         durationStr: durStr,
         isOngoing,
-        status: isOngoing ? 'On Duty' : 'Completed'
+        status: dayStatus
       };
     });
   }, [filteredCheckpoints, filteredDailyHistory, journey]);
@@ -531,6 +534,11 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
   const collapseAllDays = () => {
     setExpandedDays({});
   };
+
+  const isShiftlessMode = Boolean(
+    journey?.shiftless_mode ||
+    String(journey?.org_id || orgId || '').trim().toLowerCase() === 'medanta'
+  );
 
   if (!isOpen) return null;
 
@@ -1294,9 +1302,9 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                               <div style={{
                                 fontFamily: 'var(--font-mono)',
                                 fontWeight: '700',
-                                color: rec.is_checkout_verified ? '#15803d' : '#b45309'
+                                color: (rec.is_checkout_verified || rec.status === 'Checked Out') ? '#15803d' : '#b45309'
                               }}>
-                                {rec.is_checkout_verified ? (rec.check_out_display || formatTimeIST(rec.check_out_time)) : '● On Duty'}
+                                {(rec.is_checkout_verified || rec.status === 'Checked Out') && rec.check_out_time ? (rec.check_out_display || formatTimeIST(rec.check_out_time)) : '● On Duty'}
                               </div>
                               <div style={{ fontSize: '10px', marginTop: '2px' }}>
                                 {isManualOut ? (
@@ -1305,7 +1313,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                                   </span>
                                 ) : (
                                   <span style={{ color: '#94a3b8' }}>
-                                    {rec.is_checkout_verified ? (rec.check_out_camera || 'Staff Check-Out Exit') : 'Shift Ongoing'}
+                                    {(rec.is_checkout_verified || rec.status === 'Checked Out') ? (rec.check_out_camera || 'Staff Check-Out Exit') : (isShiftlessMode ? 'Active Inside Premises' : 'Shift Ongoing')}
                                   </span>
                                 )}
                               </div>
@@ -1562,6 +1570,11 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                                     ACTIVE TODAY
                                   </span>
                                 )}
+                                {isShiftlessMode && (
+                                  <span style={{ fontSize: '9px', fontWeight: '700', color: '#0f766e', backgroundColor: '#f0fdfa', border: '1px solid #ccfbf1', padding: '1px 6px', borderRadius: '4px' }}>
+                                    12:00 AM – 12:00 AM
+                                  </span>
+                                )}
                               </div>
                               <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
                                 {dayGroup.checkpoints.length} Camera {dayGroup.checkpoints.length === 1 ? 'Passage' : 'Passages'} Detected
@@ -1587,10 +1600,10 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                               fontWeight: '700',
                               padding: '2px 8px',
                               borderRadius: '5px',
-                              backgroundColor: dayGroup.status === 'On Duty' ? '#ecfdf5' : '#f1f5f9',
-                              color: dayGroup.status === 'On Duty' ? '#047857' : '#64748b'
+                              backgroundColor: dayGroup.status === 'On Duty' ? '#ecfdf5' : (dayGroup.status === 'Checked Out' ? '#fff7ed' : '#f1f5f9'),
+                              color: dayGroup.status === 'On Duty' ? '#047857' : (dayGroup.status === 'Checked Out' ? '#c2410c' : '#64748b')
                             }}>
-                              {dayGroup.status === 'On Duty' ? '● On Duty' : '✓ Completed'}
+                              {dayGroup.status === 'On Duty' ? '● On Duty' : (dayGroup.status === 'Checked Out' ? '✓ Checked Out' : '✓ Completed')}
                             </span>
                             <button
                               onClick={(e) => {

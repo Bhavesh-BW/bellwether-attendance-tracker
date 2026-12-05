@@ -3415,6 +3415,11 @@ class FaceTrackerEngine:
             return 'medanta'
         return c
 
+    @classmethod
+    def is_shiftless_org(cls, org_id: str = None) -> bool:
+        """Return True for organizations operating in 24h open-day (12 AM - 12 AM) shiftless mode."""
+        return cls._canon_org(org_id) == 'medanta'
+
     def _ensure_daily_cache_date(self, date_str: str = None):
         """Reset 1-day attendance and hot-gallery caches on midnight IST rollover."""
         target_date = date_str or get_ist_date_str()
@@ -3994,7 +3999,8 @@ class FaceTrackerEngine:
                 ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 0, 'in_hospital', 0, 1, ?, ?)
                 ON CONFLICT(employee_id, date) DO UPDATE SET
                     cameras_visited = excluded.cameras_visited,
-                    sightings_count = daily_attendance.sightings_count + 1
+                    sightings_count = daily_attendance.sightings_count + 1,
+                    status = CASE WHEN daily_attendance.status = 'checked_out' AND COALESCE(daily_attendance.is_checkout_verified, 0) = 0 THEN 'in_hospital' ELSE daily_attendance.status END
             """, (employee_id, date_str, new_cams_v, emp_org))
             return
 
@@ -4041,9 +4047,10 @@ class FaceTrackerEngine:
                 is_first_in = True
                 new_cams_v = camera_id
 
+            is_shiftless = self.is_shiftless_org(emp_org)
             early_flag = 0
             early_m = 0
-            if is_first_in and (d_entry is None or not d_entry.get('early_alert_sent')):
+            if (not is_shiftless) and is_first_in and (d_entry is None or not d_entry.get('early_alert_sent')):
                 try:
                     s_start = (v.get('shift_start') if v else None) or '09:00'
                     e_thresh = int((v.get('early_threshold_mins') if v else None) or 30)
@@ -4107,8 +4114,10 @@ class FaceTrackerEngine:
         # Does NOT set check-in time (check-in comes only from entry camera).
         # -------------------------------------------------------------
         if crole == 'exit':
+            is_shiftless = self.is_shiftless_org(emp_org)
+            exit_status = 'checked_out' if is_shiftless else 'in_hospital'
             if v:
-                v['today_status'] = 'in_hospital'
+                v['today_status'] = exit_status
                 v['today_check_out'] = timestamp_iso
                 v['today_check_out_camera'] = camera_id
                 v['today_check_out_camera_name'] = cam_name
@@ -4132,7 +4141,7 @@ class FaceTrackerEngine:
                 d_entry['check_out_time'] = timestamp_iso
                 d_entry['is_checkout_verified'] = False
                 d_entry['sightings_count'] = d_entry.get('sightings_count', 0) + 1
-                d_entry['status'] = 'in_hospital' if had_db_row else 'checked_out'
+                d_entry['status'] = exit_status if had_db_row else 'checked_out'
                 d_entry['has_db_row'] = True
                 new_cams_v = ','.join(sorted(c for c in d_entry['cameras_visited'] if c)) or camera_id
             else:
@@ -4157,38 +4166,40 @@ class FaceTrackerEngine:
 
             late_flag = 0
             late_ts = None
-            try:
-                dt_cout = datetime.fromisoformat(timestamp_iso).replace(tzinfo=None)
-                if 0 <= dt_cout.hour < 5:
-                    night_cooldown_key = (employee_id, 'late_night_exit_alert')
-                    last_night_ts = self.attendance_cooldowns.get(night_cooldown_key, 0)
-                    if (now_ep - last_night_ts) > 3600.0:
-                        self.attendance_cooldowns[night_cooldown_key] = now_ep
-                        late_flag = 1
-                        late_ts = timestamp_iso
-                        p_name = (v.get('name') if v else None) or employee_id
-                        alt_id = f"ALT-NIGHT-{uuid.uuid4().hex[:6].upper()}"
-                        alt_msg = f"Late Night Exit Alert: Departing premises at {dt_cout.strftime('%I:%M %p')} (after midnight 12:00 AM)"
-                        alt_payload = {
-                            'id': alt_id,
-                            'watchlist_id': employee_id,
-                            'person_name': p_name,
-                            'reason': alt_msg,
-                            'camera_id': camera_id,
-                            'camera_name': cam_name,
-                            'confidence': 1.0,
-                            'photo_b64': (v.get('photo_b64') if v else None) or '',
-                            'timestamp': get_ist_str("%I:%M:%S %p IST")
-                        }
-                        self._broadcast_alert(alt_payload)
-                        self.async_db_execute("""
-                            INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
-                        """, (alt_id, employee_id, p_name, alt_msg, camera_id, cam_name, 1.0, alt_payload['photo_b64'], timestamp_iso))
-            except Exception as _e_night:
-                print("[LATE NIGHT EXIT ALERT EXCEPTION]:", _e_night)
+            if not is_shiftless:
+                try:
+                    dt_cout = datetime.fromisoformat(timestamp_iso).replace(tzinfo=None)
+                    if 0 <= dt_cout.hour < 5:
+                        night_cooldown_key = (employee_id, 'late_night_exit_alert')
+                        last_night_ts = self.attendance_cooldowns.get(night_cooldown_key, 0)
+                        if (now_ep - last_night_ts) > 3600.0:
+                            self.attendance_cooldowns[night_cooldown_key] = now_ep
+                            late_flag = 1
+                            late_ts = timestamp_iso
+                            p_name = (v.get('name') if v else None) or employee_id
+                            alt_id = f"ALT-NIGHT-{uuid.uuid4().hex[:6].upper()}"
+                            alt_msg = f"Late Night Exit Alert: Departing premises at {dt_cout.strftime('%I:%M %p')} (after midnight 12:00 AM)"
+                            alt_payload = {
+                                'id': alt_id,
+                                'watchlist_id': employee_id,
+                                'person_name': p_name,
+                                'reason': alt_msg,
+                                'camera_id': camera_id,
+                                'camera_name': cam_name,
+                                'confidence': 1.0,
+                                'photo_b64': (v.get('photo_b64') if v else None) or '',
+                                'timestamp': get_ist_str("%I:%M:%S %p IST")
+                            }
+                            self._broadcast_alert(alt_payload)
+                            self.async_db_execute("""
+                                INSERT INTO security_alerts (id, watchlist_id, person_name, reason, camera_id, camera_name, confidence, photo_b64, timestamp, status)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+                            """, (alt_id, employee_id, p_name, alt_msg, camera_id, cam_name, 1.0, alt_payload['photo_b64'], timestamp_iso))
+                except Exception as _e_night:
+                    print("[LATE NIGHT EXIT ALERT EXCEPTION]:", _e_night)
 
-            self.async_db_execute("""
+            conflict_status = 'checked_out' if is_shiftless else 'in_hospital'
+            self.async_db_execute(f"""
                 INSERT INTO daily_attendance (
                     employee_id, date, check_in_time, check_in_camera, check_in_camera_name,
                     check_out_time, check_out_camera, check_out_camera_name,
@@ -4200,7 +4211,7 @@ class FaceTrackerEngine:
                     check_out_camera = excluded.check_out_camera,
                     check_out_camera_name = excluded.check_out_camera_name,
                     duration_minutes = excluded.duration_minutes,
-                    status = 'in_hospital',
+                    status = '{conflict_status}',
                     is_checkout_verified = 0,
                     sightings_count = daily_attendance.sightings_count + 1,
                     cameras_visited = excluded.cameras_visited,
@@ -4290,11 +4301,12 @@ class FaceTrackerEngine:
                     active_in_dt = None
 
         v_mem = self.unique_cache_by_id.get(employee_id, {})
-        mem_status = v_mem.get('today_status')
+        mem_status = v_mem.get('today_status') if v_mem.get('today_date') == date_str else None
         db_status = att_row[2] if att_row else None
-        is_checkout_verified = bool(v_mem.get('is_checkout_verified') or (att_row and att_row[3]))
-        is_on_duty = not is_checkout_verified and (mem_status == 'in_hospital' or db_status == 'in_hospital')
-        is_absent = bool(v_mem.get('is_absent_from_premises') or last_was_exit)
+        effective_status = str(mem_status or db_status or '').lower()
+        is_checkout_verified = bool((v_mem.get('is_checkout_verified') if v_mem.get('today_date') == date_str else False) or (att_row and att_row[3]))
+        is_on_duty = (not is_checkout_verified) and (effective_status == 'in_hospital')
+        is_absent = bool((v_mem.get('is_absent_from_premises') if v_mem.get('today_date') == date_str else False) or last_was_exit)
 
         # Only accumulate live minutes if employee is actively on duty INSIDE the premises (not absent/outside)
         if is_on_duty and not is_absent and active_in_dt is not None:
@@ -4319,41 +4331,54 @@ class FaceTrackerEngine:
         return max(0, calc_mins)
 
     def compute_employee_shift_metrics(self, employee_id: str, date_str: str = None) -> dict:
-        # Resolve employee shift timing
+        # Resolve employee org & shift timing
         vis_meta = self.unique_cache_by_id.get(employee_id) or {}
+        emp_org = vis_meta.get('org_id')
         shift_name = vis_meta.get('shift_name')
         shift_start = vis_meta.get('shift_start')
         shift_end = vis_meta.get('shift_end')
         early_threshold_mins = vis_meta.get('early_threshold_mins')
-        if not shift_start:
+        if (not shift_start) or (emp_org is None):
             try:
                 conn_s = sqlite3.connect(DB_PATH, timeout=5.0)
                 cur_s = conn_s.cursor()
-                cur_s.execute("SELECT shift_name, shift_start, shift_end, early_threshold_mins FROM unique_visitors WHERE id = ?", (employee_id,))
+                cur_s.execute("SELECT org_id, shift_name, shift_start, shift_end, early_threshold_mins FROM unique_visitors WHERE id = ?", (employee_id,))
                 s_row = cur_s.fetchone()
                 conn_s.close()
                 if s_row:
-                    shift_name = s_row[0] or 'General Shift'
-                    shift_start = s_row[1] or '09:00'
-                    shift_end = s_row[2] or '18:00'
-                    early_threshold_mins = int(s_row[3] or 30)
+                    emp_org = emp_org or s_row[0]
+                    shift_name = s_row[1] or 'General Shift'
+                    shift_start = s_row[2] or '09:00'
+                    shift_end = s_row[3] or '18:00'
+                    early_threshold_mins = int(s_row[4] or 30)
             except Exception:
                 pass
-        shift_name = shift_name or 'General Shift'
-        shift_start = shift_start or '09:00'
-        shift_end = shift_end or '18:00'
-        early_threshold_mins = int(early_threshold_mins or 30)
+        if emp_org is None:
+            emp_org = self.get_active_org()
+        is_shiftless = self.is_shiftless_org(emp_org)
 
-        def _fmt_shift_time(t_str):
-            try:
-                parts = str(t_str).split(':')
-                h = int(parts[0])
-                m = int(parts[1]) if len(parts) > 1 else 0
-                return f"{12 if h % 12 == 0 else h % 12}:{m:02d} {'PM' if h >= 12 else 'AM'}"
-            except Exception:
-                return str(t_str)
+        if is_shiftless:
+            shift_name = '24h Open Day'
+            shift_start = '00:00'
+            shift_end = '23:59'
+            early_threshold_mins = 0
+            shift_timing_display = '12:00 AM - 12:00 AM'
+        else:
+            shift_name = shift_name or 'General Shift'
+            shift_start = shift_start or '09:00'
+            shift_end = shift_end or '18:00'
+            early_threshold_mins = int(early_threshold_mins or 30)
 
-        shift_timing_display = f"{_fmt_shift_time(shift_start)} - {_fmt_shift_time(shift_end)}"
+            def _fmt_shift_time(t_str):
+                try:
+                    parts = str(t_str).split(':')
+                    h = int(parts[0])
+                    m = int(parts[1]) if len(parts) > 1 else 0
+                    return f"{12 if h % 12 == 0 else h % 12}:{m:02d} {'PM' if h >= 12 else 'AM'}"
+                except Exception:
+                    return str(t_str)
+
+            shift_timing_display = f"{_fmt_shift_time(shift_start)} - {_fmt_shift_time(shift_end)}"
 
         if not employee_id:
             return {
@@ -4369,6 +4394,7 @@ class FaceTrackerEngine:
                 'breaks': [], 'extended_breaks': [], 'extended_breaks_count': 0,
                 'shift_name': shift_name, 'shift_start': shift_start, 'shift_end': shift_end,
                 'shift_timing_display': shift_timing_display, 'early_threshold_mins': early_threshold_mins,
+                'shiftless_mode': is_shiftless,
                 'is_early_checkin': False, 'early_minutes': 0, 'early_duration_str': '0m',
                 'is_late_arrival': False, 'late_minutes': 0, 'late_duration_str': '0m',
                 'arrival_audit': '—', 'is_late_night_exit': False, 'late_exit_time_str': '—'
@@ -4412,7 +4438,8 @@ class FaceTrackerEngine:
                 'shift_timing_display': shift_timing_display, 'early_threshold_mins': early_threshold_mins,
                 'is_early_checkin': False, 'early_minutes': 0, 'early_duration_str': '0m',
                 'is_late_arrival': False, 'late_minutes': 0, 'late_duration_str': '0m',
-                'arrival_audit': '—', 'is_late_night_exit': False, 'late_exit_time_str': '—'
+                'arrival_audit': '—', 'is_late_night_exit': False, 'late_exit_time_str': '—',
+                'shiftless_mode': is_shiftless
             }
 
         in_t = att_row[0] if (att_row and att_row[0]) else (sightings[0][1] if sightings else None)
@@ -4421,6 +4448,15 @@ class FaceTrackerEngine:
         is_chk = bool(att_row[3]) if att_row else False
 
         status_str = 'Checked Out' if is_chk or str(db_status).lower() in ('checked out', 'checked_out') else 'On Duty'
+        is_out_effective = is_chk or (is_shiftless and status_str == 'Checked Out' and bool(out_t))
+
+        in_cam_id = att_row[5] if att_row else None
+        in_cam_name = att_row[6] if att_row else None
+        out_cam_id = att_row[7] if att_row else None
+        out_cam_name = att_row[8] if att_row else None
+
+        is_in_manual = (in_cam_id == 'manual_entry') or ('manual' in str(in_cam_name or '').lower())
+        is_out_manual = (out_cam_id == 'manual_exit') or ('manual' in str(out_cam_name or '').lower())
 
         cur_in_dt = None
         cur_exit_dt = None
@@ -4505,45 +4541,57 @@ class FaceTrackerEngine:
 
         is_currently_away = False
         away_sec = 0
-        if status_str == 'On Duty':
-            if cur_exit_dt is not None:
-                # Stepped out during active shift and currently away
-                is_currently_away = True
-                away_sec = max(0, (now_dt - cur_exit_dt).total_seconds())
-                away_min = int(away_sec / 60)
-                bh, bm = divmod(away_min, 60)
-                dur_str = f"{bh}h {bm:02d}m" if bh > 0 else f"{away_min}m"
-                is_ext = (away_min >= 60)
-                overstay = max(0, away_min - 60)
-                detailed_breaks.append({
-                    'break_id': f"{employee_id}-{cur_exit_dt.strftime('%H%M%S')}-away",
-                    'exit_time': cur_exit_dt.isoformat(),
-                    'exit_display': cur_exit_dt.strftime("%I:%M %p"),
-                    'exit_camera': cur_exit_cam,
-                    'exit_camera_name': cur_exit_cam_name or 'Exit Gate',
-                    'entry_time': None,
-                    'entry_display': 'Still Outside',
-                    'entry_camera': None,
-                    'entry_camera_name': None,
-                    'duration_minutes': away_min,
-                    'duration_str': dur_str,
-                    'is_extended': is_ext,
-                    'overstay_minutes': overstay,
-                    'overstay_str': f"+{overstay}m" if overstay > 0 else "0m",
-                    'status': 'Currently Away'
-                })
-            elif in_t:
-                try:
-                    is_today = (date_str == get_ist_date_str())
-                    meas_dt = now_dt if is_today else (latest_sighting_dt or now_dt)
-                    if cur_in_dt is not None and meas_dt > cur_in_dt:
-                        work_sec = max(0, (meas_dt - cur_in_dt).total_seconds())
-                        active_work_seconds += work_sec
-                except Exception:
-                    pass
+        is_today_date = (date_str == get_ist_date_str())
+        is_live_gate_away = (
+            is_today_date
+            and cur_exit_dt is not None
+            and (
+                status_str == 'On Duty'
+                or (
+                    is_shiftless
+                    and not is_chk
+                    and not is_out_manual
+                    and str(out_cam_id or '') not in ('manual_exit', 'auto_checkout', 'midnight_rollover')
+                )
+            )
+        )
+        if is_live_gate_away:
+            # Stepped out during active day/shift and currently outside premises
+            is_currently_away = True
+            away_sec = max(0, (now_dt - cur_exit_dt).total_seconds())
+            away_min = int(away_sec / 60)
+            bh, bm = divmod(away_min, 60)
+            dur_str = f"{bh}h {bm:02d}m" if bh > 0 else f"{away_min}m"
+            is_ext = (away_min >= 60)
+            overstay = max(0, away_min - 60)
+            detailed_breaks.append({
+                'break_id': f"{employee_id}-{cur_exit_dt.strftime('%H%M%S')}-away",
+                'exit_time': cur_exit_dt.isoformat(),
+                'exit_display': cur_exit_dt.strftime("%I:%M %p"),
+                'exit_camera': cur_exit_cam,
+                'exit_camera_name': cur_exit_cam_name or 'Exit Gate',
+                'entry_time': None,
+                'entry_display': 'Still Outside',
+                'entry_camera': None,
+                'entry_camera_name': None,
+                'duration_minutes': away_min,
+                'duration_str': dur_str,
+                'is_extended': is_ext,
+                'overstay_minutes': overstay,
+                'overstay_str': f"+{overstay}m" if overstay > 0 else "0m",
+                'status': 'Currently Away'
+            })
+        elif status_str == 'On Duty' and in_t:
+            try:
+                meas_dt = now_dt if is_today_date else (latest_sighting_dt or now_dt)
+                if cur_in_dt is not None and meas_dt > cur_in_dt:
+                    work_sec = max(0, (meas_dt - cur_in_dt).total_seconds())
+                    active_work_seconds += work_sec
+            except Exception:
+                pass
 
         # If employee is Checked Out and cur_in_dt was still open, close work session at check_out_time
-        if is_chk and out_t and cur_in_dt is not None:
+        if is_out_effective and out_t and cur_in_dt is not None:
             try:
                 out_dt_val = datetime.fromisoformat(out_t).replace(tzinfo=None)
                 if out_dt_val > cur_in_dt:
@@ -4553,12 +4601,12 @@ class FaceTrackerEngine:
             except Exception:
                 pass
 
-        # Total shift span
+        # Total shift span (12 AM -> 12 AM active window for shiftless orgs, or check-in -> check-out/now)
         try:
             first_dt = datetime.fromisoformat(in_t).replace(tzinfo=None) if in_t else (latest_sighting_dt or now_dt)
-            if is_chk and out_t:
+            if is_out_effective and out_t:
                 final_dt = datetime.fromisoformat(out_t).replace(tzinfo=None)
-            elif date_str == get_ist_date_str():
+            elif is_today_date:
                 final_dt = now_dt
             else:
                 final_dt = latest_sighting_dt or first_dt
@@ -4581,6 +4629,9 @@ class FaceTrackerEngine:
             # Employee is currently OUTSIDE:
             # work_min is strictly fixed to active work before exit!
             # break_min accounts for time outside
+            if is_shiftless and out_t and not is_chk:
+                # For 24h open-day live display while away, show active work until exit and away duration separately
+                span_min = max(span_min, int(max(60, (now_dt - first_dt).total_seconds()) / 60)) if in_t else span_min
             break_min = max(break_min, max(0, span_min - work_min))
 
         prod_pct = round((work_min / float(max(1, span_min)) * 100.0), 1) if span_min > 0 else 100.0
@@ -4588,7 +4639,7 @@ class FaceTrackerEngine:
 
         wh, wm = divmod(work_min, 60)
         bh, bm = divmod(break_min, 60)
-        sh, sm = divmod(span_min, 60)
+        span_h, span_m = divmod(span_min, 60)
 
         in_disp = '—'
         if in_t:
@@ -4598,37 +4649,29 @@ class FaceTrackerEngine:
                 in_disp = in_t.split('T')[1][:5] if 'T' in in_t else in_t
 
         out_disp = '—'
-        if out_t and is_chk:
+        if out_t and is_out_effective:
             try:
                 out_disp = datetime.fromisoformat(out_t).strftime("%I:%M %p")
             except Exception:
                 out_disp = out_t.split('T')[1][:5] if 'T' in out_t else out_t
 
-        in_cam_id = att_row[5] if att_row else None
-        in_cam_name = att_row[6] if att_row else None
-        out_cam_id = att_row[7] if att_row else None
-        out_cam_name = att_row[8] if att_row else None
-
-        is_in_manual = (in_cam_id == 'manual_entry') or ('manual' in str(in_cam_name or '').lower())
-        is_out_manual = (out_cam_id == 'manual_exit') or ('manual' in str(out_cam_name or '').lower())
-
-        # Compute Early Check-In & Late Arrival
+        # Compute Early Check-In & Late Arrival (disabled for 24h shiftless orgs)
         is_early_checkin = False
         early_mins = 0
         early_dur_str = "0m"
         is_late_arrival = False
         late_mins = 0
         late_dur_str = "0m"
-        arrival_audit = "On Time"
+        arrival_audit = "24h Open Day" if is_shiftless else "On Time"
 
-        if in_t:
+        if in_t and not is_shiftless:
             try:
                 cin_dt = datetime.fromisoformat(in_t).replace(tzinfo=None)
                 parts = shift_start.split(':')
-                sh = int(parts[0])
-                sm = int(parts[1]) if len(parts) > 1 else 0
+                sh_h = int(parts[0])
+                sh_m = int(parts[1]) if len(parts) > 1 else 0
                 d_parts = [int(p) for p in date_str.split('-')]
-                sched_start_dt = datetime(d_parts[0], d_parts[1], d_parts[2], sh, sm)
+                sched_start_dt = datetime(d_parts[0], d_parts[1], d_parts[2], sh_h, sh_m)
 
                 if cin_dt < sched_start_dt:
                     diff_sec = (sched_start_dt - cin_dt).total_seconds()
@@ -4653,10 +4696,10 @@ class FaceTrackerEngine:
             except Exception:
                 pass
 
-        # Compute Late Night Exit (after midnight 12:00 AM, between 00:00 and 05:00)
+        # Compute Late Night Exit (after midnight 12:00 AM, between 00:00 and 05:00) for shift-based orgs
         is_late_night_exit = False
         late_exit_time_str = "—"
-        if out_t and is_chk:
+        if (not is_shiftless) and out_t and is_chk:
             try:
                 cout_dt = datetime.fromisoformat(out_t).replace(tzinfo=None)
                 if 0 <= cout_dt.hour < 5:
@@ -4668,7 +4711,7 @@ class FaceTrackerEngine:
         for b in detailed_breaks:
             try:
                 b_exit_dt = datetime.fromisoformat(b['exit_time']).replace(tzinfo=None)
-                if 0 <= b_exit_dt.hour < 5:
+                if (not is_shiftless) and (0 <= b_exit_dt.hour < 5):
                     b['is_late_night_exit'] = True
                     b['late_night_exit_str'] = b_exit_dt.strftime("%I:%M %p")
                     if not is_late_night_exit:
@@ -4681,22 +4724,25 @@ class FaceTrackerEngine:
                 b['is_late_night_exit'] = False
                 b['late_night_exit_str'] = "—"
 
+        ongoing_label = 'Active (Inside)' if is_shiftless else 'Shift Ongoing'
+        ongoing_cam_label = 'Active Inside Premises' if is_shiftless else 'Shift Ongoing'
+
         return {
             'status': status_str,
             'check_in_time': in_t,
             'check_in_display': in_disp,
             'check_in_camera': in_cam_id or 'entry',
             'check_in_camera_name': in_cam_name or ('Manual Override (Admin)' if is_in_manual else 'Staff Inbound Entry'),
-            'check_out_time': out_t if is_chk else None,
-            'check_out_display': out_disp if is_chk else 'Shift Ongoing',
+            'check_out_time': out_t if is_out_effective else None,
+            'check_out_display': out_disp if is_out_effective else ongoing_label,
             'check_out_camera': out_cam_id or ('manual_exit' if is_out_manual else 'exit'),
-            'check_out_camera_name': (out_cam_name or ('Manual Override (Admin)' if is_out_manual else 'Staff Check-Out Exit')) if is_chk else 'Shift Ongoing',
+            'check_out_camera_name': (out_cam_name or ('Manual Override (Admin)' if is_out_manual else 'Staff Check-Out Exit')) if is_out_effective else ongoing_cam_label,
             'working_minutes': work_min,
             'working_str': f"{wh}h {wm:02d}m",
             'break_minutes': break_min,
             'break_str': f"{bh}h {bm:02d}m",
             'shift_span_minutes': span_min,
-            'shift_span_str': f"{sh}h {sm:02d}m",
+            'shift_span_str': f"{span_h}h {span_m:02d}m",
             'productivity_pct': prod_pct,
             'in_count': max(1 if in_t else 0, in_count),
             'out_count': out_count,
@@ -4712,6 +4758,7 @@ class FaceTrackerEngine:
             'shift_end': shift_end,
             'shift_timing_display': shift_timing_display,
             'early_threshold_mins': early_threshold_mins,
+            'shiftless_mode': is_shiftless,
             'is_early_checkin': is_early_checkin,
             'early_minutes': early_mins,
             'early_duration_str': early_dur_str,
@@ -4812,8 +4859,8 @@ class FaceTrackerEngine:
                 'check_in_camera': r[3] or r[2] or 'Main Porch Entry',
                 'is_check_in_manual': bool((r[3] or '').startswith('manual') or (r[2] or '').startswith('manual')),
                 'check_out_time': out_t,
-                'check_out_display': out_disp,
-                'check_out_camera': r[6] or r[5] or ('Main porch exit' if is_chk else 'Ongoing'),
+                'check_out_display': m['check_out_display'] if (out_disp or m.get('shiftless_mode')) else out_disp,
+                'check_out_camera': r[6] or r[5] or ('Main porch exit' if is_chk else ('Active Inside Premises' if m.get('shiftless_mode') else 'Ongoing')),
                 'is_check_out_manual': bool((r[6] or '').startswith('manual') or (r[5] or '').startswith('manual')),
                 'is_checkout_verified': is_chk,
                 'duration_minutes': dur_m,
@@ -4826,6 +4873,9 @@ class FaceTrackerEngine:
                 'shift_span_str': m['shift_span_str'],
                 'productivity_pct': m['productivity_pct'],
                 'break_count': m['break_count'],
+                'shift_name': m.get('shift_name', 'General Shift'),
+                'shift_timing_display': m.get('shift_timing_display', '09:00 AM - 06:00 PM'),
+                'shiftless_mode': m.get('shiftless_mode', False),
                 'status': 'Checked Out' if (is_chk or st == 'checked_out') else 'In Hospital',
                 'cameras_visited': (r[10] or '').split(','),
                 'in_count': max(day_in_cnt, m['in_count']),
@@ -5008,19 +5058,79 @@ class FaceTrackerEngine:
         time.sleep(15)  # Warmup delay
         while True:
             try:
+                self._ensure_daily_cache_date()
+                self.rollover_shiftless_previous_days()
                 if getattr(self, 'auto_checkout_enabled', True):
                     self.run_auto_checkout_audit()
             except Exception as e:
                 print(f"[AUTO CHECKOUT LOOP ERROR]: {e}")
             time.sleep(60)
 
+    def rollover_shiftless_previous_days(self):
+        """
+        Clean midnight 12:00 AM closure for 24h open-day (shiftless) orgs like Medanta.
+        Closes unverified rows from past dates (date < today_str) without injecting
+        synthetic 18:00 checkouts or altering historical visitor_sightings breaks.
+        """
+        today_str = get_ist_date_str()
+        conn = sqlite3.connect(DB_PATH, timeout=15.0)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT da.id, da.employee_id, da.date, da.check_in_time, da.check_out_time,
+                   da.check_out_camera, da.check_out_camera_name, COALESCE(u.org_id, 'medanta')
+            FROM daily_attendance da
+            JOIN unique_visitors u ON da.employee_id = u.id
+            WHERE da.date < ?
+              AND (da.status = 'in_hospital' OR da.is_checkout_verified = 0 OR da.is_checkout_verified IS NULL)
+        """, (today_str,))
+        rows = cur.fetchall()
+
+        closed_rows = []
+        for da_id, emp_id, row_date, cin_t, cout_t, cout_cam, cout_cam_name, emp_org in rows:
+            if not self.is_shiftless_org(emp_org):
+                continue
+            final_cout = cout_t
+            final_cam = cout_cam
+            final_cam_name = cout_cam_name
+            if not final_cout:
+                final_cout = f"{row_date}T23:59:59"
+                final_cam = 'midnight_rollover'
+                final_cam_name = 'Day End (12:00 AM Rollover)'
+            cur.execute("""
+                UPDATE daily_attendance
+                SET check_out_time = ?,
+                    check_out_camera = ?,
+                    check_out_camera_name = ?,
+                    status = 'checked_out',
+                    is_checkout_verified = 1
+                WHERE id = ?
+            """, (final_cout, final_cam, final_cam_name, da_id))
+            closed_rows.append((da_id, emp_id, row_date))
+
+        conn.commit()
+        conn.close()
+
+        for da_id, emp_id, row_date in closed_rows:
+            try:
+                metrics = self.compute_employee_shift_metrics(emp_id, row_date)
+                conn_u = sqlite3.connect(DB_PATH, timeout=10.0)
+                conn_u.execute("UPDATE daily_attendance SET duration_minutes = ? WHERE id = ?", (metrics['working_minutes'], da_id))
+                conn_u.commit()
+                conn_u.close()
+            except Exception:
+                pass
+        return len(closed_rows)
+
     def run_auto_checkout_audit(self):
         """
         Automated shift conclusion check-out engine.
-        If an employee is marked in hospital / on duty on today's shift,
-        and current time is past their assigned shift_end + auto_checkout_buffer_mins,
-        and they have not been seen exiting, auto check-out completes their shift.
+        - For shift-based orgs (e.g. Bellwether): auto check-out at shift_end + buffer_mins.
+        - For 24h open-day shiftless orgs (Medanta): skips fixed shift_end auto-checkout
+          and relies on clean 12:00 AM midnight rollover via rollover_shiftless_previous_days().
         """
+        self._ensure_daily_cache_date()
+        self.rollover_shiftless_previous_days()
+
         now_dt = get_ist_now()
         today_str = get_ist_date_str()
         buffer_mins = getattr(self, 'auto_checkout_buffer_mins', 30)
@@ -5043,6 +5153,8 @@ class FaceTrackerEngine:
 
         checked_out_list = []
         for emp_id, emp_name, emp_org, s_name, s_start, s_end, cin_time, da_id in rows:
+            if self.is_shiftless_org(emp_org):
+                continue
             try:
                 end_parts = [int(p) for p in s_end.split(':')]
                 s_end_time = datetime.strptime(s_end[:5], "%H:%M").time()
@@ -5209,6 +5321,8 @@ class FaceTrackerEngine:
     ) -> dict:
         if not org_id:
             org_id = self.get_active_org()
+        self._ensure_daily_cache_date()
+        is_org_shiftless = self.is_shiftless_org(org_id)
 
         today_str = get_ist_date_str()
         now_ist = get_ist_now()
@@ -5381,14 +5495,15 @@ class FaceTrackerEngine:
                     'productivity_pct': 0.0, 'in_count': 0, 'out_count': 0, 'break_count': 0,
                     'is_checkout_verified': False, 'is_check_in_manual': False, 'is_check_out_manual': False,
                     'breaks': [], 'extended_breaks': [], 'extended_breaks_count': 0,
-                    'shift_name': s_name or 'General Shift',
-                    'shift_start': s_start or '09:00',
-                    'shift_end': s_end or '18:00',
-                    'shift_timing_display': f"{_fmt_shift_tm(s_start or '09:00')} - {_fmt_shift_tm(s_end or '18:00')}",
-                    'early_threshold_mins': int(early_thr or 30),
+                    'shift_name': '24h Open Day' if is_org_shiftless else (s_name or 'General Shift'),
+                    'shift_start': '00:00' if is_org_shiftless else (s_start or '09:00'),
+                    'shift_end': '23:59' if is_org_shiftless else (s_end or '18:00'),
+                    'shift_timing_display': '12:00 AM - 12:00 AM' if is_org_shiftless else f"{_fmt_shift_tm(s_start or '09:00')} - {_fmt_shift_tm(s_end or '18:00')}",
+                    'early_threshold_mins': 0 if is_org_shiftless else int(early_thr or 30),
+                    'shiftless_mode': is_org_shiftless,
                     'is_early_checkin': False, 'early_minutes': 0, 'early_duration_str': '0m',
                     'is_late_arrival': False, 'late_minutes': 0, 'late_duration_str': '0m',
-                    'arrival_audit': '—', 'is_late_night_exit': False, 'late_exit_time_str': '—'
+                    'arrival_audit': '24h Open Day' if is_org_shiftless else '—', 'is_late_night_exit': False, 'late_exit_time_str': '—'
                 }
             status = m['status']
             if status == 'Absent':
@@ -5683,6 +5798,7 @@ class FaceTrackerEngine:
             'period': period or ('single' if len(date_list) == 1 else 'custom'),
             'date_range_label': date_range_lbl,
             'org_id': org_id,
+            'shiftless_mode': is_org_shiftless,
             'summary': summary,
             'employees': out_employees,
             'all_absences': extended_absences_all,
@@ -6368,20 +6484,34 @@ class FaceTrackerEngine:
                 latest_cctv_crop = cp['body_b64']
                 break
 
+        emp_org_j = v_mem.get('org_id') or self.get_active_org()
+        is_shiftless_j = self.is_shiftless_org(emp_org_j)
+        raw_today_st = today_rec.get('status') if today_rec else (v_mem.get('today_status') if v_mem.get('today_date') == today_date_str else None)
+        norm_today_st = str(raw_today_st or '').upper()
+        if norm_today_st == 'CHECKED_OUT':
+            norm_today_st = 'CHECKED OUT'
+        elif norm_today_st == 'IN_HOSPITAL':
+            norm_today_st = 'IN HOSPITAL'
+
         return {
             'visitor_id': vis_row[0],
             'employee_id': vis_row[0],
             'emp_code': vis_row[0],
+            'org_id': emp_org_j,
+            'shiftless_mode': is_shiftless_j,
             'name': display_name,
             'display_name': display_name,
             'registered_name': reg_name,
             'is_enrolled': is_enrolled_staff,
             'department': v_mem.get('department', 'Hospital Staff'),
             'designation': v_mem.get('designation', 'Staff Member'),
-            'shift_name': v_mem.get('shift_name', 'General Shift'),
-            'shift_start': v_mem.get('shift_start', '09:00'),
-            'shift_end': v_mem.get('shift_end', '18:00'),
-            'early_threshold_mins': v_mem.get('early_threshold_mins', 30),
+            'shift_name': '24h Open Day' if is_shiftless_j else v_mem.get('shift_name', 'General Shift'),
+            'shift_start': '00:00' if is_shiftless_j else v_mem.get('shift_start', '09:00'),
+            'shift_end': '23:59' if is_shiftless_j else v_mem.get('shift_end', '18:00'),
+            'shift_timing_display': '12:00 AM - 12:00 AM' if is_shiftless_j else None,
+            'early_threshold_mins': 0 if is_shiftless_j else v_mem.get('early_threshold_mins', 30),
+            'today_status': norm_today_st,
+            'today_duration_str': today_rec.get('duration_str') if today_rec else '0h 00m',
             'gender': vis_row[1],
             'age': vis_row[2] or 30,
             'first_seen': f_raw,
@@ -7115,6 +7245,7 @@ class FaceTrackerEngine:
         return results
 
     def get_kpis(self, period='today', org_id=None):
+        self._ensure_daily_cache_date()
         conn = sqlite3.connect(DB_PATH, timeout=20.0)
         cur = conn.cursor()
         p = str(period or 'today').lower().strip()
@@ -7193,44 +7324,50 @@ class FaceTrackerEngine:
         absent_today = max(0, total_personnel - staff_present_today)
         absent_pct = round((absent_today / max(1, total_personnel)) * 100, 1)
 
-        # 3. Dynamic Late Arrivals Calculation across shifts
-        cur.execute(f"""
-            SELECT da.employee_id, time(da.check_in_time), 
-                   COALESCE(uv.shift_name, 'General Shift'), 
-                   COALESCE(uv.shift_start, '09:00')
-            FROM daily_attendance da
-            JOIN unique_visitors uv ON da.employee_id = uv.id
-            WHERE {target_date_sql_da} AND {org_uv_joined} AND da.check_in_time IS NOT NULL
-        """)
-        all_cin = cur.fetchall()
+        # 3. Dynamic Late Arrivals Calculation across shifts (disabled for 24h open-day orgs)
+        is_org_shiftless = self.is_shiftless_org(org_id)
+        if is_org_shiftless:
+            shift_groups = {}
+            late_arrivals = 0
+            late_pct = 0.0
+        else:
+            cur.execute(f"""
+                SELECT da.employee_id, time(da.check_in_time), 
+                       COALESCE(uv.shift_name, 'General Shift'), 
+                       COALESCE(uv.shift_start, '09:00')
+                FROM daily_attendance da
+                JOIN unique_visitors uv ON da.employee_id = uv.id
+                WHERE {target_date_sql_da} AND {org_uv_joined} AND da.check_in_time IS NOT NULL
+            """)
+            all_cin = cur.fetchall()
 
-        shift_groups = {
-            'all': {'count': 0, 'total': len(all_cin), 'start': '09:00', 'display': 'All Shifts', 'label': 'All Shifts'},
-            'General Shift': {'count': 0, 'total': 0, 'start': '09:00', 'display': '09:00 AM', 'label': 'General Shift (09:00 AM)'},
-            'Morning Shift': {'count': 0, 'total': 0, 'start': '07:00', 'display': '07:00 AM', 'label': 'Morning Shift (07:00 AM)'},
-            'Evening Shift': {'count': 0, 'total': 0, 'start': '15:00', 'display': '03:00 PM', 'label': 'Evening Shift (03:00 PM)'},
-            'Night Shift': {'count': 0, 'total': 0, 'start': '23:00', 'display': '11:00 PM', 'label': 'Night Shift (11:00 PM)'}
-        }
+            shift_groups = {
+                'all': {'count': 0, 'total': len(all_cin), 'start': '09:00', 'display': 'All Shifts', 'label': 'All Shifts'},
+                'General Shift': {'count': 0, 'total': 0, 'start': '09:00', 'display': '09:00 AM', 'label': 'General Shift (09:00 AM)'},
+                'Morning Shift': {'count': 0, 'total': 0, 'start': '07:00', 'display': '07:00 AM', 'label': 'Morning Shift (07:00 AM)'},
+                'Evening Shift': {'count': 0, 'total': 0, 'start': '15:00', 'display': '03:00 PM', 'label': 'Evening Shift (03:00 PM)'},
+                'Night Shift': {'count': 0, 'total': 0, 'start': '23:00', 'display': '11:00 PM', 'label': 'Night Shift (11:00 PM)'}
+            }
 
-        late_all_count = 0
-        for emp_id, in_t_str, s_name, s_start in all_cin:
-            s_start_cmp = f"{s_start[:5]}:00" if len(s_start) >= 5 else "09:00:00"
-            is_late = in_t_str > s_start_cmp if in_t_str else False
-            if is_late:
-                late_all_count += 1
-            s_key = s_name if s_name in shift_groups else 'General Shift'
-            shift_groups[s_key]['total'] += 1
-            if is_late:
-                shift_groups[s_key]['count'] += 1
+            late_all_count = 0
+            for emp_id, in_t_str, s_name, s_start in all_cin:
+                s_start_cmp = f"{s_start[:5]}:00" if len(s_start) >= 5 else "09:00:00"
+                is_late = in_t_str > s_start_cmp if in_t_str else False
+                if is_late:
+                    late_all_count += 1
+                s_key = s_name if s_name in shift_groups else 'General Shift'
+                shift_groups[s_key]['total'] += 1
+                if is_late:
+                    shift_groups[s_key]['count'] += 1
 
-        shift_groups['all']['count'] = late_all_count
-        late_arrivals = min(late_all_count, staff_present_today)
-        late_pct = round((late_arrivals / max(1, staff_present_today)) * 100, 1)
+            shift_groups['all']['count'] = late_all_count
+            late_arrivals = min(late_all_count, staff_present_today)
+            late_pct = round((late_arrivals / max(1, staff_present_today)) * 100, 1)
 
-        for k, v in shift_groups.items():
-            tot = v['total']
-            cnt = v['count']
-            v['percent'] = round((cnt / max(1, tot)) * 100, 1) if tot > 0 else 0.0
+            for k, v in shift_groups.items():
+                tot = v['total']
+                cnt = v['count']
+                v['percent'] = round((cnt / max(1, tot)) * 100, 1) if tot > 0 else 0.0
 
         # 4. Active Time calculation
         cur.execute(f"""
@@ -7408,7 +7545,9 @@ class FaceTrackerEngine:
             'is_rtsp_connected': pipe.is_rtsp_connected if pipe else False,
             'error_msg': pipe.error_msg if pipe else None,
             'period': p,
-            'period_label': period_label
+            'period_label': period_label,
+            'shift_mode': '24h_open_day' if is_org_shiftless else 'fixed_shifts',
+            'shiftless_mode': is_org_shiftless
         }
 
     def get_traffic_trend(self, period='today', org_id=None):
@@ -7445,7 +7584,8 @@ class FaceTrackerEngine:
                 GROUP BY hr
             ''')
             hour_data = {r[0]: {'total': r[1], 'females': r[2], 'males': r[3]} for r in cur.fetchall()}
-            for h in range(8, 20):
+            hrs = range(0, 24) if self.is_shiftless_org(org_id) else range(8, 20)
+            for h in hrs:
                 lbl = f"{h:02d}:00"
                 hd = hour_data.get(lbl, {'total': 0, 'males': 0, 'females': 0})
                 chart_data.append({
@@ -7469,7 +7609,8 @@ class FaceTrackerEngine:
                 GROUP BY hr
             ''')
             hour_data = {r[0]: {'total': r[1], 'females': r[2], 'males': r[3]} for r in cur.fetchall()}
-            for h in range(8, 20):
+            hrs = range(0, 24) if self.is_shiftless_org(org_id) else range(8, 20)
+            for h in hrs:
                 lbl = f"{h:02d}:00"
                 hd = hour_data.get(lbl, {'total': 0, 'males': 0, 'females': 0})
                 chart_data.append({
@@ -7683,6 +7824,7 @@ class FaceTrackerEngine:
 
         fetched_rows = cur.fetchall()
         today_str_check = get_ist_now().strftime('%Y-%m-%d')
+        self._ensure_daily_cache_date(today_str_check)
         vis_ids = list({r[0] for r in fetched_rows if r and r[0]})
         today_sight_map = {}
         active_30d_ids = set()
@@ -7866,14 +8008,16 @@ class FaceTrackerEngine:
                     today_check_out = mem_cout
                     today_check_out_raw = mem_cout
                     today_check_out_cam = v_mem.get('today_check_out_camera')
-                    if v_mem.get('is_checkout_verified') and v_mem.get('today_status') == 'checked_out':
+                    if v_mem.get('today_status') == 'checked_out' and (v_mem.get('is_checkout_verified') or self.is_shiftless_org(v_mem.get('org_id') or org_id)):
                         today_status = 'CHECKED OUT'
-                        is_checkout_verified = True
+                        is_checkout_verified = bool(v_mem.get('is_checkout_verified'))
 
-                if v_mem.get('today_status') == 'checked_out' and v_mem.get('is_checkout_verified'):
+                if v_mem.get('today_status') == 'checked_out' and (v_mem.get('is_checkout_verified') or self.is_shiftless_org(v_mem.get('org_id') or org_id)):
                     today_status = 'CHECKED OUT'
-                    is_checkout_verified = True
-                elif today_check_in and not is_checkout_verified:
+                    is_checkout_verified = bool(v_mem.get('is_checkout_verified'))
+                elif v_mem.get('today_status') == 'in_hospital' and today_check_in:
+                    today_status = 'IN HOSPITAL'
+                elif today_check_in and not is_checkout_verified and today_status != 'CHECKED OUT':
                     today_status = 'IN HOSPITAL'
 
             # If employee has not checked in today at all, enforce strictly clean absent state
@@ -8000,10 +8144,12 @@ class FaceTrackerEngine:
                 'avg_time_spent_30d': stats_30d.get('avg_daily_time_str') if stats_30d else '0h 00m',
                 'attendance_pct_30d': stats_30d.get('attendance_pct') if stats_30d else 0.0,
                 'restricted_cameras': v_mem.get('restricted_cameras') or [],
-                'shift_name': v_mem.get('shift_name', 'General Shift'),
-                'shift_start': v_mem.get('shift_start', '09:00'),
-                'shift_end': v_mem.get('shift_end', '18:00'),
-                'early_threshold_mins': v_mem.get('early_threshold_mins', 30),
+                'shift_name': '24h Open Day' if self.is_shiftless_org(v_mem.get('org_id') or org_id) else v_mem.get('shift_name', 'General Shift'),
+                'shift_start': '00:00' if self.is_shiftless_org(v_mem.get('org_id') or org_id) else v_mem.get('shift_start', '09:00'),
+                'shift_end': '23:59' if self.is_shiftless_org(v_mem.get('org_id') or org_id) else v_mem.get('shift_end', '18:00'),
+                'shift_timing_display': '12:00 AM - 12:00 AM' if self.is_shiftless_org(v_mem.get('org_id') or org_id) else None,
+                'shiftless_mode': self.is_shiftless_org(v_mem.get('org_id') or org_id),
+                'early_threshold_mins': 0 if self.is_shiftless_org(v_mem.get('org_id') or org_id) else v_mem.get('early_threshold_mins', 30),
                 'stats_30d': stats_30d
             })
         conn.close()
@@ -8032,6 +8178,7 @@ class FaceTrackerEngine:
         sec = str(section or 'details').strip().lower()
 
         today_str_check = get_ist_now().strftime('%Y-%m-%d')
+        self._ensure_daily_cache_date(today_str_check)
 
         with self.matrix_lock:
             org_items = [
@@ -8278,9 +8425,14 @@ class FaceTrackerEngine:
                 today_check_out = mem_cout
                 today_check_out_raw = mem_cout
                 today_check_out_cam = v.get('today_check_out_camera')
-                if v.get('is_checkout_verified') and v.get('today_status') == 'checked_out':
+                emp_is_shiftless = self.is_shiftless_org(v.get('org_id') or org_id)
+                if v.get('today_status') == 'checked_out' and (v.get('is_checkout_verified') or emp_is_shiftless):
                     today_status = 'CHECKED OUT'
-                    is_checkout_verified = True
+                    is_checkout_verified = bool(v.get('is_checkout_verified'))
+                elif v.get('today_status') == 'in_hospital' and today_check_in:
+                    today_status = 'IN HOSPITAL'
+            elif v.get('today_status') == 'in_hospital' and today_check_in:
+                today_status = 'IN HOSPITAL'
 
             if not today_check_in:
                 today_dur_str = "—"
@@ -8364,10 +8516,12 @@ class FaceTrackerEngine:
                 'avg_time_spent_30d': stats_30d.get('avg_daily_time_str') if stats_30d else '0h 00m',
                 'attendance_pct_30d': stats_30d.get('attendance_pct') if stats_30d else 0.0,
                 'restricted_cameras': v.get('restricted_cameras') or [],
-                'shift_name': v.get('shift_name', 'General Shift'),
-                'shift_start': v.get('shift_start', '09:00'),
-                'shift_end': v.get('shift_end', '18:00'),
-                'early_threshold_mins': v.get('early_threshold_mins', 30),
+                'shift_name': '24h Open Day' if self.is_shiftless_org(v.get('org_id') or org_id) else v.get('shift_name', 'General Shift'),
+                'shift_start': '00:00' if self.is_shiftless_org(v.get('org_id') or org_id) else v.get('shift_start', '09:00'),
+                'shift_end': '23:59' if self.is_shiftless_org(v.get('org_id') or org_id) else v.get('shift_end', '18:00'),
+                'shift_timing_display': '12:00 AM - 12:00 AM' if self.is_shiftless_org(v.get('org_id') or org_id) else None,
+                'shiftless_mode': self.is_shiftless_org(v.get('org_id') or org_id),
+                'early_threshold_mins': 0 if self.is_shiftless_org(v.get('org_id') or org_id) else v.get('early_threshold_mins', 30),
                 'stats_30d': stats_30d,
             })
 

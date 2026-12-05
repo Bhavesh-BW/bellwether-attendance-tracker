@@ -85,6 +85,8 @@ export default function EmployeeRegistry({
   activeOrgId,
   isLoading = false
 }) {
+  const isShiftlessOrg = String(activeOrgId || '').trim().toLowerCase() === 'medanta';
+
   // Top Tabs: 'details' (Employee Details) | 'absent' (Absent from Premises) | 'auto_enroll' (Auto-Enrolled Profiles) | 'watchlist' (Security Watchlist)
   const [activeSection, setActiveSection] = useState(activeSectionProp || 'details');
   useEffect(() => {
@@ -2324,7 +2326,7 @@ export default function EmployeeRegistry({
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '12px' }}>
               <thead>
                 <tr style={{ backgroundColor: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
-                  {['Employee ID', 'Name / Status', 'Department', 'Role', 'Assigned Shift', 'Today In', 'Last Sighting', 'Today Out', 'Duty Hours', 'Actions'].map(h => (
+                  {['Employee ID', 'Name / Status', 'Department', 'Role', isShiftlessOrg ? 'Tracking Mode' : 'Assigned Shift', 'Today In', 'Last Sighting', 'Today Out', 'Duty Hours', 'Actions'].map(h => (
                     <th key={h} style={{ padding: '10px 14px', fontSize: '11px', fontWeight: '800', color: '#475569', whiteSpace: 'nowrap' }}>{h}</th>
                   ))}
                 </tr>
@@ -2487,7 +2489,7 @@ export default function EmployeeRegistry({
 
                       {/* Assigned Shift */}
                       <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
-                        {isEditing ? (
+                        {isEditing && !(isShiftlessOrg || v.shiftless_mode) ? (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }} onClick={e => e.stopPropagation()}>
                             <select
                               value={editForm.shift_name || 'General Shift'}
@@ -2523,6 +2525,27 @@ export default function EmployeeRegistry({
                                 style={{ padding: '2px 4px', borderRadius: '4px', border: '1px solid #cbd5e1', fontSize: '10px' }}
                               />
                             </div>
+                          </div>
+                        ) : (isShiftlessOrg || v.shiftless_mode) ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '1px' }}>
+                            <span style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '2px 6px',
+                              borderRadius: '4px',
+                              fontSize: '11px',
+                              fontWeight: '700',
+                              backgroundColor: '#f0f9ff',
+                              color: '#0369a1',
+                              border: '1px solid #bae6fd',
+                              width: 'fit-content'
+                            }}>
+                              🕒 24h Open Day
+                            </span>
+                            <span style={{ fontSize: '10px', color: '#64748b', fontFamily: 'var(--font-mono)' }}>
+                              12:00 AM – 12:00 AM
+                            </span>
                           </div>
                         ) : (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '1px' }}>
@@ -2766,10 +2789,12 @@ export default function EmployeeRegistry({
               </div>
               <div>
                 <h4 style={{ margin: 0, fontSize: '15px', fontWeight: '800', color: '#134e4a' }}>
-                  Daily Attendance & Shift Movement Ledger
+                  {isShiftlessOrg ? 'Daily Attendance & 24h In/Out Movement Ledger' : 'Daily Attendance & Shift Movement Ledger'}
                 </h4>
                 <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#0f766e' }}>
-                  Full shift audit for <strong>{ledgerDate}</strong>: First In, Final Out, Working vs Break Intervals, and Biometric Productivity.
+                  {isShiftlessOrg
+                    ? <>Full 12:00 AM – 12:00 AM journey audit for <strong>{ledgerDate}</strong>: First In, Last Out, Active Inside vs Outside Break Intervals.</>
+                    : <>Full shift audit for <strong>{ledgerDate}</strong>: First In, Final Out, Working vs Break Intervals, and Biometric Productivity.</>}
                 </p>
               </div>
             </div>
@@ -2792,18 +2817,22 @@ export default function EmployeeRegistry({
                 <div style={{ fontSize: '16px', fontWeight: '800', color: '#64748b' }}>{ledgerData?.summary?.absent_count ?? 0}</div>
                 <div style={{ fontSize: '10px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase' }}>Absent</div>
               </div>
-              <div style={{ textAlign: 'center', padding: '6px 12px', backgroundColor: '#ffffff', borderRadius: '8px', border: '1px solid #fde68a', minWidth: '70px' }}>
-                <div style={{ fontSize: '16px', fontWeight: '800', color: '#b45309' }}>{ledgerData?.summary?.early_checkin_count ?? 0}</div>
-                <div style={{ fontSize: '10px', fontWeight: '700', color: '#b45309', textTransform: 'uppercase' }}>⚡ Early In</div>
-              </div>
-              <div style={{ textAlign: 'center', padding: '6px 12px', backgroundColor: '#ffffff', borderRadius: '8px', border: '1px solid #fed7aa', minWidth: '70px' }}>
-                <div style={{ fontSize: '16px', fontWeight: '800', color: '#c2410c' }}>{ledgerData?.summary?.late_arrivals_count ?? ledgerData?.employees?.filter(e => e.is_late_arrival).length ?? 0}</div>
-                <div style={{ fontSize: '10px', fontWeight: '700', color: '#c2410c', textTransform: 'uppercase' }}>⚠️ Late In</div>
-              </div>
-              <div style={{ textAlign: 'center', padding: '6px 12px', backgroundColor: '#ffffff', borderRadius: '8px', border: '1px solid #fca5a5', minWidth: '70px' }}>
-                <div style={{ fontSize: '16px', fontWeight: '800', color: '#991b1b' }}>{ledgerData?.summary?.late_night_exit_count ?? 0}</div>
-                <div style={{ fontSize: '10px', fontWeight: '700', color: '#991b1b', textTransform: 'uppercase' }}>🌙 Late Exit</div>
-              </div>
+              {!isShiftlessOrg && (
+                <>
+                  <div style={{ textAlign: 'center', padding: '6px 12px', backgroundColor: '#ffffff', borderRadius: '8px', border: '1px solid #fde68a', minWidth: '70px' }}>
+                    <div style={{ fontSize: '16px', fontWeight: '800', color: '#b45309' }}>{ledgerData?.summary?.early_checkin_count ?? 0}</div>
+                    <div style={{ fontSize: '10px', fontWeight: '700', color: '#b45309', textTransform: 'uppercase' }}>⚡ Early In</div>
+                  </div>
+                  <div style={{ textAlign: 'center', padding: '6px 12px', backgroundColor: '#ffffff', borderRadius: '8px', border: '1px solid #fed7aa', minWidth: '70px' }}>
+                    <div style={{ fontSize: '16px', fontWeight: '800', color: '#c2410c' }}>{ledgerData?.summary?.late_arrivals_count ?? ledgerData?.employees?.filter(e => e.is_late_arrival).length ?? 0}</div>
+                    <div style={{ fontSize: '10px', fontWeight: '700', color: '#c2410c', textTransform: 'uppercase' }}>⚠️ Late In</div>
+                  </div>
+                  <div style={{ textAlign: 'center', padding: '6px 12px', backgroundColor: '#ffffff', borderRadius: '8px', border: '1px solid #fca5a5', minWidth: '70px' }}>
+                    <div style={{ fontSize: '16px', fontWeight: '800', color: '#991b1b' }}>{ledgerData?.summary?.late_night_exit_count ?? 0}</div>
+                    <div style={{ fontSize: '10px', fontWeight: '700', color: '#991b1b', textTransform: 'uppercase' }}>🌙 Late Exit</div>
+                  </div>
+                </>
+              )}
               <div style={{ textAlign: 'center', padding: '6px 14px', backgroundColor: '#0f766e', borderRadius: '8px', color: '#ffffff', minWidth: '85px' }}>
                 <div style={{ fontSize: '16px', fontWeight: '800' }}>{ledgerData?.summary?.avg_working_str ?? '0h 00m'}</div>
                 <div style={{ fontSize: '10px', fontWeight: '700', opacity: 0.9, textTransform: 'uppercase' }}>Avg Working</div>
@@ -2863,9 +2892,11 @@ export default function EmployeeRegistry({
                   ['on_duty', `🟢 On Duty (${ledgerData?.counts?.on_duty ?? ledgerData?.summary?.on_duty_count ?? 0})`],
                   ['checked_out', `✓ Checked Out (${ledgerData?.counts?.checked_out ?? ledgerData?.summary?.checked_out_count ?? 0})`],
                   ['absent', `⚪ Absent (${ledgerData?.counts?.absent ?? ledgerData?.summary?.absent_count ?? 0})`],
-                  ['early', `⚡ Early In (${ledgerData?.counts?.early ?? ledgerData?.summary?.early_checkin_count ?? 0})`],
-                  ['late_in', `⚠️ Late In (${ledgerData?.counts?.late_in ?? ledgerData?.summary?.late_arrivals_count ?? 0})`],
-                  ['late_exit', `🌙 Late Night (${ledgerData?.counts?.late_exit ?? ledgerData?.summary?.late_night_exit_count ?? 0})`]
+                  ...(!isShiftlessOrg ? [
+                    ['early', `⚡ Early In (${ledgerData?.counts?.early ?? ledgerData?.summary?.early_checkin_count ?? 0})`],
+                    ['late_in', `⚠️ Late In (${ledgerData?.counts?.late_in ?? ledgerData?.summary?.late_arrivals_count ?? 0})`],
+                    ['late_exit', `🌙 Late Night (${ledgerData?.counts?.late_exit ?? ledgerData?.summary?.late_night_exit_count ?? 0})`]
+                  ] : [])
                 ].map(([sid, slabel]) => (
                   <button
                     key={sid}
@@ -3053,7 +3084,7 @@ export default function EmployeeRegistry({
                 }}
               >
                 <span>🚪</span>
-                <span>Shift End Bulk Check-Out</span>
+                <span>{isShiftlessOrg ? 'End-of-Day Bulk Check-Out' : 'Shift End Bulk Check-Out'}</span>
               </button>
             </div>
           </div>
@@ -3088,8 +3119,8 @@ export default function EmployeeRegistry({
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>Final Out (Exit)</th>
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>Working Time</th>
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>Break Time</th>
-                  <th style={{ padding: '10px 14px', fontWeight: '800' }}>Shift Span</th>
-                  <th style={{ padding: '10px 14px', fontWeight: '800' }}>Shift Timing</th>
+                  <th style={{ padding: '10px 14px', fontWeight: '800' }}>{isShiftlessOrg ? 'Day Span' : 'Shift Span'}</th>
+                  <th style={{ padding: '10px 14px', fontWeight: '800' }}>{isShiftlessOrg ? 'Tracking Window' : 'Shift Timing'}</th>
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>Passages</th>
                   <th style={{ padding: '10px 14px', fontWeight: '800' }}>Quick Actions</th>
                 </tr>
@@ -3329,7 +3360,7 @@ export default function EmployeeRegistry({
                             fontWeight: '700',
                             color: isCheckedOut ? '#15803d' : (isOnDuty ? '#b45309' : '#94a3b8')
                           }}>
-                            {isCheckedOut ? (emp.check_out_display || '—') : (isOnDuty ? '● Shift Ongoing' : '—')}
+                            {isCheckedOut ? (emp.check_out_display || '—') : (isOnDuty ? (isShiftlessOrg ? '● Active (Inside)' : '● Shift Ongoing') : '—')}
                           </div>
                           {emp.is_late_night_exit && (
                             <div style={{ marginTop: '2px' }}>
@@ -3801,10 +3832,12 @@ export default function EmployeeRegistry({
                   </div>
                   <div>
                     <h4 style={{ margin: 0, fontSize: '14px', fontWeight: '800', color: '#9a3412' }}>
-                      Shift Working Hours — Live Absence Monitoring
+                      {isShiftlessOrg ? '24h Open Day (12 AM – 12 AM) — Live Outside Monitoring' : 'Shift Working Hours — Live Absence Monitoring'}
                     </h4>
                     <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#c2410c' }}>
-                      Tracks on-duty employees who crossed the exit gate during working hours and have not yet returned. Checked-out employees are excluded.
+                      {isShiftlessOrg
+                        ? 'Tracks employees who entered today and crossed an exit gate without returning yet. Completed daytime exits + returns stay logged permanently in the Break & Absence Log; the live away list resets at 12:00 AM.'
+                        : 'Tracks on-duty employees who crossed the exit gate during working hours and have not yet returned. Checked-out employees are excluded.'}
                     </p>
                   </div>
                 </div>
@@ -6833,9 +6866,22 @@ export default function EmployeeRegistry({
                   alignItems: 'center',
                   gap: '6px'
                 }}>
-                  🕒 Assigned Shift & Shift Timings
+                  {isShiftlessOrg ? '🕒 Tracking Schedule (24h Continuous Mode)' : '🕒 Assigned Shift & Shift Timings'}
                 </h4>
-                
+
+                {isShiftlessOrg ? (
+                  <div style={{
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    backgroundColor: '#f0f9ff',
+                    border: '1px solid #bae6fd',
+                    color: '#0369a1',
+                    fontSize: '12px',
+                    fontWeight: '700'
+                  }}>
+                    24h Open Day (12:00 AM – 12:00 AM) — Full day In/Out events tracked continuously without fixed 9–6 shifts or auto-checkout.
+                  </div>
+                ) : (
                 <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr 1fr', gap: '10px' }}>
                   <div>
                     <label style={{ display: 'block', fontSize: '11px', fontWeight: '700', color: '#475569', marginBottom: '4px' }}>
@@ -6942,6 +6988,7 @@ export default function EmployeeRegistry({
                     />
                   </div>
                 </div>
+                )}
               </div>
 
               {/* RESTRICTED CAMERAS CHECKPOINTS SECTION */}

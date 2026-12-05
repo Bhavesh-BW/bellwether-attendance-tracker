@@ -677,6 +677,7 @@ export default function App() {
           handleBlacklist(vid, null, 'Flagged from Journey Audit');
         }}
         onEmployeeUpdated={fetchData}
+        orgId={activeOrgId}
       />
 
       {/* Main Header */}

@@ -161,50 +161,17 @@ export default function KpiCards({ kpis, period = 'today', onDataRefresh, orgId,
           )
         },
         {
-          id: 'late_arrivals',
-          label: 'Late Arrivals',
-          value: Number(displayLateCount).toLocaleString(),
-          secondary: `(${displayLatePct}%)`,
-          subtext: null,
-          action: (
-            <div style={{ display: 'inline-flex', alignItems: 'center', maxWidth: '100%' }}>
-              <select
-                value={selectedLateShift}
-                onChange={(e) => {
-                  e.stopPropagation();
-                  setSelectedLateShift(e.target.value);
-                }}
-                style={{
-                  background: '#fff7ed',
-                  border: '1px solid #fed7aa',
-                  color: '#c2410c',
-                  borderRadius: '5px',
-                  padding: '1px 4px',
-                  fontSize: '9.5px',
-                  fontWeight: '700',
-                  cursor: 'pointer',
-                  outline: 'none',
-                  maxWidth: '110px',
-                  width: 'auto',
-                  boxSizing: 'border-box'
-                }}
-                title="Select shift to view late arrival count"
-              >
-                <option value="all">All Shifts</option>
-                <option value="General Shift">General (9 AM)</option>
-                <option value="Morning Shift">Morning (7 AM)</option>
-                <option value="Evening Shift">Evening (3 PM)</option>
-                <option value="Night Shift">Night (11 PM)</option>
-              </select>
-            </div>
-          ),
-          accent: '#ea580c', // Orange
-          bgLight: '#ffedd5',
+          id: 'tracking_window',
+          label: 'Tracking Window',
+          value: '12 AM – 12 AM',
+          secondary: '24h Open Day',
+          subtext: 'Continuous In/Out Movement (No Fixed Shift)',
+          accent: '#0284c7', // Sky
+          bgLight: '#e0f2fe',
           icon: (
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ea580c" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0284c7" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="10" />
-              <line x1="12" y1="8" x2="12" y2="12" />
-              <line x1="12" y1="16" x2="12.01" y2="16" />
+              <polyline points="12 6 12 12 16 14" />
             </svg>
           )
         }
