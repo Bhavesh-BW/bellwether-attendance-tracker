@@ -2826,21 +2826,21 @@ class FaceTrackerEngine:
                             query_gender=ig, gender_conf=gc, is_exit=is_exit_camera, org_id=cam_org
                         )
 
-                        # Secondary verification against anchor embeddings + stricter clarity guard for borderline 0.47-0.509
+                        # Secondary verification against anchor embeddings + clarity guard for borderline < 0.48
                         if mv is not None:
                             vis_embs = [ve for ve in mv.get('embeddings', [mv.get('embedding')]) if ve is not None]
                             if vis_embs:
                                 max_indiv = max(cosine_sim(emb, ve) for ve in vis_embs)
                                 if mv.get('is_ignored'):
-                                    min_crop_sim = 0.46
+                                    min_crop_sim = 0.445
                                 elif mv.get('is_enrolled'):
-                                    min_crop_sim = 0.49 if is_exit_camera else 0.47
+                                    min_crop_sim = 0.455 if is_exit_camera else 0.445
                                 else:
                                     min_crop_sim = 0.52 if is_exit_camera else 0.50
                                 if max_indiv < min_crop_sim:
                                     mv, sim = None, 0.0
-                                elif mv.get('is_enrolled') and (not mv.get('is_ignored')) and max_indiv < 0.51:
-                                    if snap.get('det_score', 0) < 0.62 or snap.get('quality_score', 0) < 22.0:
+                                elif mv.get('is_enrolled') and (not mv.get('is_ignored')) and max_indiv < 0.48:
+                                    if snap.get('det_score', 0) < 0.62 or snap.get('quality_score', 0) < 20.0:
                                         mv, sim = None, 0.0
 
                         # Exit non-enrolled guard: require active today & >=2 snapshots or high sim
@@ -2861,21 +2861,29 @@ class FaceTrackerEngine:
                             # Find closest runner-up across org slice once if needed on final miss
                             pass
 
-                    # Multi-frame consensus for borderline matches (0.47-0.539): avoid locking 1-frame evening glare
-                    if best_match is not None and (not best_match.get('is_ignored')) and (best_bl is None) and best_sim < 0.54:
+                    # Multi-frame consensus for borderline matches (< 0.48): avoid locking 1-frame evening glare
+                    if best_match is not None and (not best_match.get('is_ignored')) and (best_bl is None) and best_sim < 0.48:
                         n_valid_snaps = sum(1 for k_i in range(s_idx, e_idx) if embs[k_i] is not None)
+                        crisp_single = (
+                            best_sim >= 0.465
+                            and best_snap is not None
+                            and best_snap.get('det_score', 0) >= 0.72
+                            and best_snap.get('quality_score', 0) >= 40.0
+                        )
                         if (not job.get('is_final')) and n_valid_snaps < 2:
                             # Defer resolving until track accumulates a 2nd frame or closes
                             best_match = None
-                        elif n_valid_snaps >= 2 and best_sim < 0.52:
+                        elif n_valid_snaps >= 2:
                             m_embs = [ve for ve in best_match.get('embeddings', [best_match.get('embedding')]) if ve is not None]
                             if m_embs:
                                 agreeing = sum(
                                     1 for k_i in range(s_idx, e_idx)
-                                    if embs[k_i] is not None and max(cosine_sim(embs[k_i], ve) for ve in m_embs) >= 0.45
+                                    if embs[k_i] is not None and max(cosine_sim(embs[k_i], ve) for ve in m_embs) >= 0.43
                                 )
-                                if agreeing < 2:
+                                if agreeing < 2 and not crisp_single:
                                     best_match = None
+                        elif not crisp_single:
+                            best_match = None
 
                     if best_match is not None:
                         if best_match.get('is_ignored'):
@@ -3807,7 +3815,7 @@ class FaceTrackerEngine:
         if vis is None:
             return False
         if vis.get('is_enrolled'):
-            return sim >= 0.55
+            return sim >= 0.50
         return sim >= max(0.56, threshold)
 
     def _match_from_sims(self, sims: np.ndarray, idx_list: list, threshold: float = 0.55, recent_threshold: float = 0.50, recent_seconds: float = 900.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, org_id: str = None):
@@ -3854,13 +3862,13 @@ class FaceTrackerEngine:
                 return False
             return True
 
-        # TIER 1: ENROLLED HOSPITAL STAFF PRIORITY (stricter bar for 16k gallery; allow 0.46 for ignored counter guards)
+        # TIER 1: ENROLLED HOSPITAL STAFF PRIORITY (sweet-spot bar for 16k gallery; allow 0.45 for ignored counter guards)
         best_enrolled_vis = None
         best_enrolled_sim = 0.0
-        enr_threshold = 0.50 if is_exit else 0.48
+        enr_threshold = 0.46 if is_exit else 0.45
         for idx in top_k_indices:
             sim = float(sims[idx])
-            if sim < 0.46:
+            if sim < 0.45:
                 break
             vis = idx_list[idx]
             if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
@@ -3869,15 +3877,16 @@ class FaceTrackerEngine:
                 continue
             cand_gender = vis.get('gender')
             if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
-                if sim < 0.52 and (gender_conf > 0.90 or (sim < 0.50 and gender_conf > 0.82)):
+                if sim < 0.52 and (gender_conf > 0.90 or (sim < 0.48 and gender_conf > 0.82)):
                     continue
-            req_thr = 0.46 if vis.get('is_ignored') else enr_threshold
+            req_thr = 0.45 if vis.get('is_ignored') else enr_threshold
             if sim >= req_thr and sim > best_enrolled_sim:
                 best_enrolled_vis = vis
                 best_enrolled_sim = sim
 
         if best_enrolled_vis is not None:
-            if _passes_distinct_margin(best_enrolled_vis, best_enrolled_sim, min_gap=0.04, high_conf_bypass=0.56):
+            enr_gap = 0.015 if best_enrolled_sim >= 0.50 else 0.025
+            if _passes_distinct_margin(best_enrolled_vis, best_enrolled_sim, min_gap=enr_gap, high_conf_bypass=0.54):
                 return best_enrolled_vis, best_enrolled_sim
             return None, 0.0
 
