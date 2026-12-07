@@ -2766,7 +2766,7 @@ class FaceTrackerEngine:
                 if first_job is None:
                     continue
                 jobs = [first_job]
-                while len(jobs) < 8:
+                while len(jobs) < 12:
                     try:
                         nxt = self.capture_queue.get_nowait()
                         if nxt is not None:
@@ -2797,6 +2797,18 @@ class FaceTrackerEngine:
                 embs = self._extract_embeddings_from_snapshots_batch(flat_snaps)
                 genders = self._estimate_gender_from_snapshots_batch(flat_snaps, active_jobs[0]['camera_id'])
 
+                # Batched Two-Tier Gallery Search (Hot Cache GEMM -> Full Gallery GEMM per org)
+                query_meta = [None] * len(flat_snaps)
+                for job, (s_idx, e_idx) in zip(active_jobs, job_snap_slices):
+                    j_org = job.get('org_id')
+                    j_exit = job.get('is_exit_camera', False)
+                    for k_i in range(s_idx, e_idx):
+                        ig, gc, _ = genders[k_i]
+                        query_meta[k_i] = (ig, gc, j_exit, j_org)
+                gallery_matches, full_sims_out = self.search_gallery_batch(
+                    embs, query_meta, threshold=0.55, recent_threshold=0.50
+                )
+
                 for job, (s_idx, e_idx) in zip(active_jobs, job_snap_slices):
                     tref = job.get('track_ref')
                     if tref is not None and tref.get('matched_ever'):
@@ -2821,10 +2833,7 @@ class FaceTrackerEngine:
                             continue
                         ig, gc, age_v = genders[k_i]
                         m_bl, m_bl_sim = self.search_watchlist(emb, threshold=0.58)
-                        mv, sim = self.search_gallery(
-                            emb, threshold=0.55, recent_threshold=0.50,
-                            query_gender=ig, gender_conf=gc, is_exit=is_exit_camera, org_id=cam_org
-                        )
+                        mv, sim = gallery_matches[k_i]
 
                         # Secondary verification against anchor embeddings + clarity guard for borderline < 0.465
                         if mv is not None:
@@ -2897,21 +2906,28 @@ class FaceTrackerEngine:
                                 best_gender[0], best_gender[1], best_gender[2]
                             )
                     elif job.get('is_final') and (tref is None or not tref.get('unmatched_logged')):
-                        # Pick highest-ranked snapshot in track, find runner-up similarity, and archive to unmatched_captures
+                        # Pick highest-ranked snapshot in track, reuse cached full-gallery sims if available, and archive
+                        top_k_i = s_idx
                         top_snap = flat_snaps[s_idx]
                         top_emb = embs[s_idx]
                         ig, gc, age_v = genders[s_idx]
                         for k_i in range(s_idx, e_idx):
-                            if flat_snaps[k_i].get('snap_rank', 0) >= top_snap.get('snap_rank', 0) and embs[k_i] is not None:
+                            if embs[k_i] is not None and (top_emb is None or flat_snaps[k_i].get('snap_rank', 0) >= top_snap.get('snap_rank', 0)):
+                                top_k_i = k_i
                                 top_snap = flat_snaps[k_i]
                                 top_emb = embs[k_i]
                                 ig, gc, age_v = genders[k_i]
                         if top_emb is not None:
-                            with self.matrix_lock:
-                                mat, idx_l = self._get_org_gallery_slice(cam_org)
-                                if mat is not None and len(idx_l) > 0 and len(top_emb) == mat.shape[1]:
-                                    sims_all = np.dot(mat, top_emb)
-                                    runner_up_vis, runner_up_sim = self._find_best_runner_up(sims_all, idx_l, org_id=cam_org)
+                            cached_entry = full_sims_out[top_k_i]
+                            if cached_entry is not None:
+                                sims_all, idx_l = cached_entry
+                                runner_up_vis, runner_up_sim = self._find_best_runner_up(sims_all, idx_l, org_id=cam_org)
+                            else:
+                                with self.matrix_lock:
+                                    mat, idx_l = self._get_org_gallery_slice(cam_org)
+                                    if mat is not None and len(idx_l) > 0 and len(top_emb) == mat.shape[1]:
+                                        sims_all = np.dot(mat, top_emb)
+                                        runner_up_vis, runner_up_sim = self._find_best_runner_up(sims_all, idx_l, org_id=cam_org)
                         if tref is not None:
                             tref['unmatched_logged'] = True
                             if tref.get('visitor_id') is None:
@@ -3986,6 +4002,80 @@ class FaceTrackerEngine:
                 recent_seconds=recent_seconds, query_gender=query_gender,
                 gender_conf=gender_conf, is_exit=is_exit, org_id=org_id
             )
+
+    def search_gallery_batch(
+        self,
+        embs: list,
+        meta_list: list,
+        threshold: float = 0.55,
+        recent_threshold: float = 0.50,
+        recent_seconds: float = 900.0,
+        use_hot_cache: bool = True,
+    ):
+        """Two-tier batched gallery search (hot-cache GEMM -> full-gallery GEMM per org).
+        Returns (matches, full_sims_out) where matches[i] is (vis, sim) identical to
+        search_gallery(...), and full_sims_out[i] caches (sims_1d, idx_list) for Tier-2 queries.
+        """
+        n = len(embs)
+        matches = [(None, 0.0)] * n
+        full_sims_out = [None] * n
+        if n == 0:
+            return matches, full_sims_out
+
+        org_groups = {}
+        for i, emb in enumerate(embs):
+            if emb is None:
+                continue
+            org_i = meta_list[i][3]
+            gkey = self._canon_org(org_i) if (org_i and org_i != 'all') else 'all'
+            if gkey not in org_groups:
+                org_groups[gkey] = (org_i, [])
+            org_groups[gkey][1].append(i)
+
+        with self.matrix_lock:
+            for org_val, idxs in org_groups.values():
+                cold_idxs = []
+                if use_hot_cache:
+                    hot_mat, hot_idx = self._get_daily_hot_slice(org_val)
+                    if hot_mat is not None and len(hot_idx) > 0:
+                        hot_sims_list = self._compute_sims_for_matrix(hot_mat, [embs[i] for i in idxs])
+                        for pos, i in enumerate(idxs):
+                            h_sims = hot_sims_list[pos]
+                            ig, gc, is_ex, org_i = meta_list[i]
+                            if h_sims is not None:
+                                hot_vis, hot_sim = self._match_from_sims(
+                                    h_sims, hot_idx,
+                                    threshold=threshold, recent_threshold=recent_threshold,
+                                    recent_seconds=recent_seconds, query_gender=ig,
+                                    gender_conf=gc, is_exit=is_ex, org_id=org_i
+                                )
+                                if self._is_hot_confident_match(hot_vis, hot_sim, threshold=threshold):
+                                    matches[i] = (hot_vis, hot_sim)
+                                    continue
+                            cold_idxs.append(i)
+                    else:
+                        cold_idxs = list(idxs)
+                else:
+                    cold_idxs = list(idxs)
+
+                if cold_idxs:
+                    mat, idx_list = self._get_org_gallery_slice(org_val)
+                    if mat is not None and len(idx_list) > 0:
+                        full_sims_list = self._compute_sims_for_matrix(mat, [embs[i] for i in cold_idxs])
+                        for pos, i in enumerate(cold_idxs):
+                            f_sims = full_sims_list[pos]
+                            if f_sims is None:
+                                continue
+                            full_sims_out[i] = (f_sims, idx_list)
+                            ig, gc, is_ex, org_i = meta_list[i]
+                            matches[i] = self._match_from_sims(
+                                f_sims, idx_list,
+                                threshold=threshold, recent_threshold=recent_threshold,
+                                recent_seconds=recent_seconds, query_gender=ig,
+                                gender_conf=gc, is_exit=is_ex, org_id=org_i
+                            )
+
+        return matches, full_sims_out
 
     def search_watchlist(self, emb: np.ndarray, threshold: float = 0.60):
         with self.matrix_lock:
