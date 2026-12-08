@@ -44,7 +44,7 @@ def _check_ffmpeg_cuda_hwaccel():
     if not FFMPEG_BIN:
         return False
     try:
-        res = subprocess.run([FFMPEG_BIN, "-hwaccels"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+        res = subprocess.run([FFMPEG_BIN, "-hwaccels"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
         return b'cuda' in res.stdout.lower()
     except Exception:
         return False
@@ -55,7 +55,7 @@ def _check_ffmpeg_nvenc():
     if not FFMPEG_BIN:
         return False
     try:
-        res = subprocess.run([FFMPEG_BIN, "-encoders"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+        res = subprocess.run([FFMPEG_BIN, "-encoders"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
         return b'h264_nvenc' in res.stdout.lower()
     except Exception:
         return False
@@ -823,7 +823,7 @@ class CameraStreamPipeline:
                         "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height",
                         "-of", "csv=p=0", self.rtsp_url
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
                 )
                 txt = res.stdout.decode('utf-8', 'ignore').strip().splitlines()
                 if txt and ',' in txt[0]:
@@ -849,7 +849,7 @@ class CameraStreamPipeline:
                 cap_w, cap_h, codec_name = self._probe_stream_size()
                 use_cuda = FFMPEG_CUDA_HWACCEL and (codec_name in ('h264', 'hevc', 'unknown'))
                 for attempt in range(2):
-                    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error"]
+                    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "2"]
                     cuvid_dec = "hevc_cuvid" if codec_name == "hevc" else "h264_cuvid"
                     if use_cuda:
                         cmd.extend(["-c:v", cuvid_dec, "-resize", f"{cap_w}x{cap_h}"])
@@ -864,22 +864,22 @@ class CameraStreamPipeline:
                         "-max_delay", "500000",
                         "-i", self.rtsp_url,
                         "-f", "rawvideo",
-                        "-pix_fmt", "bgr24",
+                        "-pix_fmt", "nv12",
                     ])
                     if not use_cuda:
                         cmd.extend(["-s", f"{cap_w}x{cap_h}"])
-                    cmd.extend(["-r", "25", "-an", "-sn", "pipe:1"])
+                    cmd.extend(["-r", "12", "-an", "-sn", "pipe:1"])
                     proc = None
                     got_any_frame = False
+                    frame_bytes = (cap_w * cap_h * 3) // 2
                     try:
                         proc = subprocess.Popen(
                             cmd,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL,
-                            bufsize=cap_w * cap_h * 3 * 2
+                            bufsize=frame_bytes * 2
                         )
                         self.proc = proc
-                        frame_bytes = cap_w * cap_h * 3
 
                         while self.running and self.generation == gen:
                             if proc.poll() is not None:
@@ -907,7 +907,8 @@ class CameraStreamPipeline:
 
                             got_any_frame = True
                             self._offline_streak = 0
-                            frame = np.frombuffer(b''.join(chunks), dtype=np.uint8).reshape((cap_h, cap_w, 3))
+                            nv12 = np.frombuffer(b''.join(chunks), dtype=np.uint8).reshape((cap_h * 3 // 2, cap_w))
+                            frame = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
                             with self.lock:
                                 self.is_rtsp_connected = True
                                 self.error_msg = None
