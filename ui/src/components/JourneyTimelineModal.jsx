@@ -36,6 +36,20 @@ const processImageFile = (file) => {
 import React, { useEffect, useState, useMemo } from 'react';
 import { LoadingSpinner } from './LoadingSpinner';
 
+const resolveImgSrc = (val) => {
+  if (!val || typeof val !== 'string') return '';
+  if (
+    val.startsWith('data:') ||
+    val.startsWith('/api/') ||
+    val.startsWith('http://') ||
+    val.startsWith('https://') ||
+    val.startsWith('blob:')
+  ) {
+    return val;
+  }
+  return `data:image/jpeg;base64,${val}`;
+};
+
 const formatTimeIST = (ts) => {
   if (!ts) return 'N/A';
   const s = String(ts).trim();
@@ -552,8 +566,8 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
 
   // Photo & multi-crops
   const crops = Array.isArray(journey?.crops) && journey.crops.length > 0 ? journey.crops : (journey?.photo_b64 ? [journey.photo_b64] : []);
-  const activeCrop = crops[selectedCropIdx] || crops[0] || null;
-  const bodyPhoto = journey?.latest_torso_b64 || journey?.torso_b64 || (journey?.photo_b64 && !crops.includes(journey.photo_b64) && journey.photo_b64 !== activeCrop ? journey.photo_b64 : null);
+  const activeCrop = crops[selectedCropIdx] || crops[0] || journey?.matched_photo_url || null;
+  const bodyPhoto = journey?.latest_captured_body_url || journey?.latest_torso_b64 || journey?.torso_b64 || (journey?.photo_b64 && !crops.includes(journey.photo_b64) && journey.photo_b64 !== activeCrop ? journey.photo_b64 : null);
 
   return (
     <div style={{
@@ -885,10 +899,10 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                 <div
                   onClick={() => {
                     if (!activeCrop) return;
-                    const src = activeCrop.startsWith('data:') ? activeCrop : `data:image/jpeg;base64,${activeCrop}`;
+                    const src = resolveImgSrc(activeCrop);
                     setPreviewImg({
                       src,
-                      title: `${empName} • Face Biometrics (Angle ${selectedCropIdx + 1}/${crops.length})`,
+                      title: `${empName} • Face Biometrics (Angle ${selectedCropIdx + 1}/${crops.length || 1})`,
                       meta: journey?.department || 'Biometric Profile Angle'
                     });
                   }}
@@ -908,7 +922,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                   }}>
                   {activeCrop ? (
                     <img
-                      src={activeCrop.startsWith('data:') ? activeCrop : `data:image/jpeg;base64,${activeCrop}`}
+                      src={resolveImgSrc(activeCrop)}
                       alt="Face crop"
                       style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                     />
@@ -972,7 +986,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                         }}
                       >
                         <img
-                          src={c.startsWith('data:') ? c : `data:image/jpeg;base64,${c}`}
+                          src={resolveImgSrc(c)}
                           alt={`Angle ${idx + 1}`}
                           style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                         />
@@ -1037,7 +1051,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
               <div
                 onClick={() => {
                   if (!bodyPhoto) return;
-                  const src = bodyPhoto.startsWith('data:') ? bodyPhoto : `data:image/jpeg;base64,${bodyPhoto}`;
+                  const src = resolveImgSrc(bodyPhoto);
                   setPreviewImg({
                     src,
                     title: `${journey?.last_camera_name || 'Staff Inbound Entry'} • Torso / Outfit Footage`,
@@ -1061,7 +1075,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                 }}>
                 {bodyPhoto ? (
                   <img
-                    src={bodyPhoto.startsWith('data:') ? bodyPhoto : `data:image/jpeg;base64,${bodyPhoto}`}
+                    src={resolveImgSrc(bodyPhoto)}
                     alt="Body/Outfit"
                     style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                   />
@@ -1722,9 +1736,8 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                                       </div>
                                     </div>
 
-                                    {/* Human Verification Biometric Images */}
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
-                                      {/* 1. Verified Face Capture */}
+                                    {/* Human Verification Side-by-Side Biometric Images (Captured vs Matched + Outfit) */}
+                                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flexShrink: 0 }}>
                                       {(() => {
                                         if (cp.is_manual || cp.photo_b64 === 'MANUAL_OVERRIDE') {
                                           return (
@@ -1745,53 +1758,135 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                                             </div>
                                           );
                                         }
-                                        const faceImg = cp.face_b64 || cp.photo_b64 || crops[idx % Math.max(1, crops.length)] || activeCrop;
-                                        if (!faceImg) return null;
-                                        const src = faceImg.startsWith('data:') ? faceImg : `data:image/jpeg;base64,${faceImg}`;
+
+                                        // 1. Live Captured Face Crop (strictly zero fallback to enrolled profile photos)
+                                        const legacyPhotoOk = cp.photo_b64 && !crops.includes(cp.photo_b64);
+                                        const capturedRaw = cp.captured_face_url || cp.face_b64 || (!cp.matched_photo_url && legacyPhotoOk ? cp.photo_b64 : null);
+                                        const capturedSrc = resolveImgSrc(capturedRaw);
+
+                                        // 2. Matched Enrolled Employee Photo
+                                        const mIdx = Number.isInteger(cp.matched_photo_idx) ? cp.matched_photo_idx : 0;
+                                        const matchedRaw = cp.matched_photo_url || crops[mIdx] || activeCrop;
+                                        const matchedSrc = resolveImgSrc(matchedRaw);
+
                                         return (
-                                          <div
-                                            onClick={() => setPreviewImg({
-                                              src,
-                                              title: `${cp.camera_name} • Face Capture`,
-                                              meta: `${cp.time_display || formatDateTimeIST(cp.timestamp)} • Biometric Match ${cp.confidence || 98.5}%`
-                                            })}
-                                            style={{
-                                              display: 'flex',
-                                              flexDirection: 'column',
-                                              alignItems: 'center',
-                                              gap: '3px',
-                                              cursor: 'pointer'
-                                            }}
-                                            title="Click to zoom facial capture for human verification"
-                                          >
-                                            <div style={{
-                                              width: '56px',
-                                              height: '56px',
-                                              borderRadius: '10px',
-                                              overflow: 'hidden',
-                                              border: '2px solid #0284c7',
-                                              boxShadow: '0 2px 4px rgba(2, 132, 199, 0.2)',
-                                              backgroundColor: '#e0f2fe',
-                                              position: 'relative'
-                                            }}>
-                                              <img
-                                                src={src}
-                                                alt="Face Capture"
-                                                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                                              />
-                                            </div>
-                                            <span style={{ fontSize: '9px', fontWeight: '800', color: '#0369a1', letterSpacing: '0.3px' }}>
-                                              FACE CROP
-                                            </span>
-                                          </div>
+                                          <>
+                                            {capturedSrc ? (
+                                              <div
+                                                onClick={() => setPreviewImg({
+                                                  src: capturedSrc,
+                                                  title: `${cp.camera_name} • Live Captured Face`,
+                                                  meta: `${cp.time_display || formatDateTimeIST(cp.timestamp)} • Biometric Match ${cp.confidence || 98.5}%`
+                                                })}
+                                                style={{
+                                                  display: 'flex',
+                                                  flexDirection: 'column',
+                                                  alignItems: 'center',
+                                                  gap: '3px',
+                                                  cursor: 'pointer'
+                                                }}
+                                                title="Live camera face crop captured at this checkpoint"
+                                              >
+                                                <div style={{
+                                                  width: '56px',
+                                                  height: '56px',
+                                                  borderRadius: '10px',
+                                                  overflow: 'hidden',
+                                                  border: '2px solid #0284c7',
+                                                  boxShadow: '0 2px 4px rgba(2, 132, 199, 0.2)',
+                                                  backgroundColor: '#e0f2fe',
+                                                  position: 'relative'
+                                                }}>
+                                                  <img
+                                                    src={capturedSrc}
+                                                    alt="Live Captured Face"
+                                                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                                                  />
+                                                </div>
+                                                <span style={{ fontSize: '9px', fontWeight: '800', color: '#0369a1', letterSpacing: '0.3px' }}>
+                                                  CAPTURED
+                                                </span>
+                                              </div>
+                                            ) : (
+                                              <div
+                                                style={{
+                                                  display: 'flex',
+                                                  flexDirection: 'column',
+                                                  alignItems: 'center',
+                                                  gap: '3px'
+                                                }}
+                                                title="No live camera face crop stored for this sighting"
+                                              >
+                                                <div style={{
+                                                  width: '56px',
+                                                  height: '56px',
+                                                  borderRadius: '10px',
+                                                  border: '1.5px dashed #cbd5e1',
+                                                  backgroundColor: '#f8fafc',
+                                                  display: 'flex',
+                                                  alignItems: 'center',
+                                                  justifyContent: 'center',
+                                                  padding: '4px',
+                                                  textAlign: 'center',
+                                                  fontSize: '9px',
+                                                  fontWeight: '700',
+                                                  color: '#94a3b8',
+                                                  lineHeight: 1.15
+                                                }}>
+                                                  No Live Crop
+                                                </div>
+                                                <span style={{ fontSize: '9px', fontWeight: '700', color: '#94a3b8', letterSpacing: '0.3px' }}>
+                                                  CAPTURED
+                                                </span>
+                                              </div>
+                                            )}
+
+                                            {matchedSrc ? (
+                                              <div
+                                                onClick={() => setPreviewImg({
+                                                  src: matchedSrc,
+                                                  title: `${empName} • Matched Enrolled Reference`,
+                                                  meta: `Similarity ${cp.confidence || 98.5}% • Photo #${mIdx + 1}`
+                                                })}
+                                                style={{
+                                                  display: 'flex',
+                                                  flexDirection: 'column',
+                                                  alignItems: 'center',
+                                                  gap: '3px',
+                                                  cursor: 'pointer'
+                                                }}
+                                                title="Matched enrolled employee reference photo"
+                                              >
+                                                <div style={{
+                                                  width: '56px',
+                                                  height: '56px',
+                                                  borderRadius: '10px',
+                                                  overflow: 'hidden',
+                                                  border: '2px solid #059669',
+                                                  boxShadow: '0 2px 4px rgba(5, 150, 105, 0.2)',
+                                                  backgroundColor: '#ecfdf5',
+                                                  position: 'relative'
+                                                }}>
+                                                  <img
+                                                    src={matchedSrc}
+                                                    alt="Matched Profile Photo"
+                                                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                                                  />
+                                                </div>
+                                                <span style={{ fontSize: '9px', fontWeight: '800', color: '#047857', letterSpacing: '0.3px' }}>
+                                                  MATCHED
+                                                </span>
+                                              </div>
+                                            ) : null}
+                                          </>
                                         );
                                       })()}
 
-                                      {/* 2. CCTV Torso / Outfit Capture */}
+                                      {/* 3. CCTV Torso / Outfit Capture */}
                                       {(() => {
-                                        const bodyImg = cp.body_b64;
-                                        if (!bodyImg || bodyImg === cp.face_b64 || (crops && crops.includes(bodyImg))) return null;
-                                        const src = bodyImg.startsWith('data:') ? bodyImg : `data:image/jpeg;base64,${bodyImg}`;
+                                        const bodyRaw = cp.captured_body_url || cp.body_b64;
+                                        if (!bodyRaw || bodyRaw === cp.face_b64 || (crops && crops.includes(bodyRaw))) return null;
+                                        const src = resolveImgSrc(bodyRaw);
                                         return (
                                           <div
                                             onClick={() => setPreviewImg({
