@@ -82,7 +82,7 @@ export default function App() {
     try {
       const ts = Date.now();
       const [kpiRes, camRes, trendRes, visRes, watchRes, alertRes, orgRes, faceDbRes] = await Promise.all([
-        fetch(`/api/kpis?range=${encodeURIComponent(reqRange)}&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
+        fetch(`/api/kpis?range=today&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/cameras?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/traffic-trend?range=${encodeURIComponent(reqRange)}&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/visitors?limit=100&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
@@ -96,7 +96,7 @@ export default function App() {
       if (reqOrg !== (activeOrgIdRef.current || 'bellwether')) return;
       const periodStillMatches = reqRange === (trendRangeRef.current || 'today');
 
-      if (kpiRes && periodStillMatches) {
+      if (kpiRes) {
         setKpis(kpiRes);
         if (typeof kpiRes.auto_enroll_enabled === 'boolean') {
           setAutoEnrollEnabled(kpiRes.auto_enroll_enabled);
@@ -411,19 +411,13 @@ export default function App() {
     setIsPeriodLoading(true);
     try {
       const ts = Date.now();
-      const [trendRes, kpiRes] = await Promise.all([
-        fetch(`/api/traffic-trend?range=${encodeURIComponent(newRange)}&org_id=${encodeURIComponent(currentOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-        fetch(`/api/kpis?range=${encodeURIComponent(newRange)}&org_id=${encodeURIComponent(currentOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
-      ]);
+      const trendRes = await fetch(`/api/traffic-trend?range=${encodeURIComponent(newRange)}&org_id=${encodeURIComponent(currentOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null);
       if (reqId !== periodReqIdRef.current) return;
       if (Array.isArray(trendRes)) {
         setTrendData(trendRes);
       }
-      if (kpiRes) {
-        setKpis(kpiRes);
-      }
     } catch (e) {
-      console.error("Trend/KPI fetch error:", e);
+      console.error("Trend fetch error:", e);
     } finally {
       if (reqId === periodReqIdRef.current) {
         setIsPeriodLoading(false);
@@ -1072,13 +1066,13 @@ export default function App() {
         </div>
       </div>
 
-      {/* Top 4 Attendance KPI Cards */}
+      {/* Top 4 Attendance KPI Cards (always locked to Today) */}
       <KpiCards
         kpis={kpis}
-        period={trendRange}
+        period="today"
         onDataRefresh={fetchData}
         orgId={activeOrgId}
-        loading={loading || isPeriodLoading || isOrgLoading || isManualRefreshing}
+        loading={loading || isOrgLoading || isManualRefreshing}
       />
 
       {/* Dynamic Multi-Camera Main Stage (LiveHudFeed + TrafficTrendChart) */}
