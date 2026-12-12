@@ -10,6 +10,7 @@ try:
     sys.stdout.reconfigure(line_buffering=True)
 except Exception:
     pass
+import re
 import time
 import math
 import uuid
@@ -92,12 +93,157 @@ MODELS = ROOT / 'models'
 
 DB_PATH = os.environ.get('FACE_TRACKER_DB', str(ROOT / 'face_tracker.db'))
 CAPTURED_DB_PATH = os.environ.get('CAPTURED_IMAGES_DB', str(ROOT / 'captured_images.db'))
+DATA_DIR = Path(DB_PATH).resolve().parent
 RTSP_BASE = os.environ.get('RTSP_BASE', 'rtsp://124.123.89.162:31554/live')
 PORT = int(os.environ.get('PORT', '8199'))
 HOST = os.environ.get('HOST', '0.0.0.0')
 EMPLOYEE_ONLY_MODE = os.environ.get('EMPLOYEE_ONLY_MODE', '1').strip().lower() in ('1', 'true', 'yes', 'on')
 RECOG_WORKERS = max(1, min(6, int(os.environ.get('RECOG_WORKERS', '2'))))
 RECOG_CUDA_DEV = int(os.environ.get('RECOG_GPU_ID', os.environ.get('CUDA_DEVICE_ID', '0')))
+
+UNIQUE_VISITORS_EXTRA_COLS = [
+    ('crops_json', 'TEXT'),
+    ('embeddings_blob', 'BLOB'),
+    ('gender_locked', 'INTEGER DEFAULT 0'),
+    ('previous_camera', 'TEXT'),
+    ('previous_camera_name', 'TEXT'),
+    ('emp_code', 'TEXT'),
+    ('name', 'TEXT'),
+    ('department', "TEXT DEFAULT 'Staff'"),
+    ('designation', "TEXT DEFAULT 'Staff Member'"),
+    ('is_enrolled', 'INTEGER DEFAULT 0'),
+    ('enrollment_date', 'TEXT'),
+    ('org_id', "TEXT DEFAULT 'medanta'"),
+    ('restricted_cameras', "TEXT DEFAULT '[]'"),
+    ('shift_name', "TEXT DEFAULT 'General Shift'"),
+    ('shift_start', "TEXT DEFAULT '09:00'"),
+    ('shift_end', "TEXT DEFAULT '18:00'"),
+    ('early_threshold_mins', 'INTEGER DEFAULT 30'),
+    ('is_ignored', 'INTEGER DEFAULT 0')
+]
+
+
+def _extract_face_db_key(raw_val: str) -> str:
+    """Normalize a DB filename, path, or key (e.g. 'gurugram_face.db') to a canonical short key."""
+    s = str(raw_val or '').strip().lower()
+    if not s:
+        return ''
+    name = Path(s).name
+    if name in ('face_tracker.db', 'face_tracker', 'default', 'main'):
+        return 'default'
+    if name.endswith('_face.db'):
+        return name[:-8]
+    if name.endswith('.db'):
+        return name[:-3]
+    return name
+
+
+def _format_face_db_label(db_key: str) -> str:
+    """Human-friendly display name for a branch face DB key."""
+    k = _extract_face_db_key(db_key)
+    if k == 'default':
+        return 'Main / Default'
+    return k.replace('_', ' ').replace('-', ' ').strip().title()
+
+
+def _parse_face_dbs(val) -> list:
+    """Parse camera face_dbs config (list, JSON array, or CSV string) into ordered unique keys."""
+    if not val:
+        return []
+    raw_items = []
+    if isinstance(val, (list, tuple, set)):
+        raw_items = list(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s or s in ('[]', 'null', 'None', 'all'):
+            return []
+        if s.startswith('['):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    raw_items = parsed
+            except Exception:
+                raw_items = [p.strip() for p in s.strip('[]').split(',')]
+        else:
+            raw_items = [p.strip() for p in s.split(',')]
+    out = []
+    seen = set()
+    for item in raw_items:
+        k = _extract_face_db_key(item)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def _discover_face_db_specs() -> list:
+    """Discover primary DB_PATH and all *_face.db branch gallery databases in DATA_DIR."""
+    specs = [{
+        'key': 'default',
+        'filename': Path(DB_PATH).name,
+        'label': _format_face_db_label('default'),
+        'path': str(Path(DB_PATH).resolve()),
+        'is_primary': True,
+    }]
+    seen_paths = {str(Path(DB_PATH).resolve())}
+    seen_keys = {'default'}
+    try:
+        if DATA_DIR.exists():
+            for p in sorted(DATA_DIR.glob('*_face.db'), key=lambda x: x.name.lower()):
+                rp = str(p.resolve())
+                if rp in seen_paths or p.name.lower().startswith('captured_'):
+                    continue
+                k = _extract_face_db_key(p.name)
+                if not k or k in seen_keys:
+                    continue
+                seen_paths.add(rp)
+                seen_keys.add(k)
+                specs.append({
+                    'key': k,
+                    'filename': p.name,
+                    'label': _format_face_db_label(k),
+                    'path': rp,
+                    'is_primary': False,
+                })
+    except Exception as _disc_err:
+        print(f"[FACE DB DISCOVERY WARN]: {_disc_err}")
+    return specs
+
+
+def _ensure_unique_visitors_schema(conn, default_org: str = 'medanta'):
+    """Ensure unique_visitors table and auxiliary indexes exist on a face gallery SQLite connection."""
+    cur = conn.cursor()
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS unique_visitors (
+            id TEXT PRIMARY KEY,
+            gender TEXT,
+            gender_confidence REAL,
+            age INTEGER,
+            embedding_json TEXT,
+            photo_b64 TEXT,
+            crops_json TEXT,
+            first_seen TEXT,
+            last_seen TEXT,
+            total_sightings INTEGER DEFAULT 1,
+            last_camera TEXT,
+            is_blacklisted INTEGER DEFAULT 0,
+            blacklist_reason TEXT
+        )
+    ''')
+    for col_name, col_def in UNIQUE_VISITORS_EXTRA_COLS:
+        try:
+            cur.execute(f'ALTER TABLE unique_visitors ADD COLUMN {col_name} {col_def}')
+        except Exception:
+            pass
+    try:
+        cur.execute("UPDATE unique_visitors SET org_id = ? WHERE org_id IS NULL OR org_id = ''", (default_org,))
+    except Exception:
+        pass
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_uv_emp_code ON unique_visitors (emp_code)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_uv_last_seen ON unique_visitors (last_seen DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_uv_is_blacklisted ON unique_visitors (is_blacklisted)")
+    return cur
+
 
 def load_cameras_from_db():
     conn = sqlite3.connect(DB_PATH, timeout=20.0)
@@ -111,39 +257,36 @@ def load_cameras_from_db():
             created_at TEXT
         )
     ''')
-    try:
-        cur.execute("ALTER TABLE cameras ADD COLUMN role TEXT DEFAULT 'entry'")
-    except Exception:
-        pass
-    try:
-        cur.execute("ALTER TABLE cameras ADD COLUMN org_id TEXT DEFAULT 'bellwether'")
-    except Exception:
-        pass
+    for cam_col in ("role TEXT DEFAULT 'entry'", "org_id TEXT DEFAULT 'bellwether'", "face_dbs TEXT DEFAULT '[]'"):
+        try:
+            cur.execute(f"ALTER TABLE cameras ADD COLUMN {cam_col}")
+        except Exception:
+            pass
     cur.execute("UPDATE cameras SET role = 'exit' WHERE (id LIKE '%exit%' OR name LIKE '%exit%') AND (role IS NULL OR role = 'entry')")
     cur.execute("UPDATE cameras SET role = 'entry' WHERE (id LIKE '%main%' OR name LIKE '%entry%' OR id LIKE '%staff%') AND (role IS NULL)")
 
     # Register staff entry and exit cameras for medanta (Demo Hospital)
-    cur.execute("INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id) VALUES ('staff', 'Staff Inbound Entry', 'Staff Gate 01 Entry', 'rtsp://124.123.89.162:31554/live/staff', datetime('now'), 'entry', 'medanta')")
-    cur.execute("INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id) VALUES ('staff_exit', 'Staff Check-Out Exit', 'Staff Gate 02 Exit', 'rtsp://124.123.89.162:31554/live/staff_exit', datetime('now'), 'exit', 'medanta')")
+    cur.execute("INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id, face_dbs) VALUES ('staff', 'Staff Inbound Entry', 'Staff Gate 01 Entry', 'rtsp://124.123.89.162:31554/live/staff', datetime('now'), 'entry', 'medanta', '[]')")
+    cur.execute("INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id, face_dbs) VALUES ('staff_exit', 'Staff Check-Out Exit', 'Staff Gate 02 Exit', 'rtsp://124.123.89.162:31554/live/staff_exit', datetime('now'), 'exit', 'medanta', '[]')")
     cur.execute("UPDATE cameras SET rtsp = 'rtsp://124.123.89.162:31554/live/staff' WHERE id = 'staff'")
     cur.execute("UPDATE cameras SET rtsp = 'rtsp://124.123.89.162:31554/live/staff_exit' WHERE id = 'staff_exit'")
     # Remove unreachable/404 streams so they don't consume CPU
     cur.execute("DELETE FROM cameras WHERE id IN ('recep1', 'outside')")
     conn.commit()
 
-    cur.execute("SELECT id, name, location, rtsp, role, org_id FROM cameras ORDER BY rowid ASC")
+    cur.execute("SELECT id, name, location, rtsp, role, org_id, COALESCE(face_dbs, '[]') FROM cameras ORDER BY rowid ASC")
     rows = cur.fetchall()
     if not rows:
         default_cams = [
-            ('staff', 'Staff Inbound Entry', 'Staff Gate 01 Entry', 'rtsp://124.123.89.162:31554/live/staff', 'entry', 'medanta'),
-            ('staff_exit', 'Staff Check-Out Exit', 'Staff Gate 02 Exit', 'rtsp://124.123.89.162:31554/live/staff_exit', 'exit', 'medanta')
+            ('staff', 'Staff Inbound Entry', 'Staff Gate 01 Entry', 'rtsp://124.123.89.162:31554/live/staff', 'entry', 'medanta', '[]'),
+            ('staff_exit', 'Staff Check-Out Exit', 'Staff Gate 02 Exit', 'rtsp://124.123.89.162:31554/live/staff_exit', 'exit', 'medanta', '[]')
         ]
         now_ts = get_ist_iso()
-        for cid, cname, cloc, crtsp, crole, corg in default_cams:
-            cur.execute('INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                        (cid, cname, cloc, crtsp, now_ts, crole, corg))
+        for cid, cname, cloc, crtsp, crole, corg, cdbs in default_cams:
+            cur.execute('INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id, face_dbs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                        (cid, cname, cloc, crtsp, now_ts, crole, corg, cdbs))
         conn.commit()
-        cur.execute("SELECT id, name, location, rtsp, role, org_id FROM cameras ORDER BY rowid ASC")
+        cur.execute("SELECT id, name, location, rtsp, role, org_id, COALESCE(face_dbs, '[]') FROM cameras ORDER BY rowid ASC")
         rows = cur.fetchall()
     conn.close()
 
@@ -151,13 +294,15 @@ def load_cameras_from_db():
     for r in rows:
         crole = r[4] if len(r) > 4 and r[4] else ('exit' if ('exit' in r[0].lower() or 'exit' in r[1].lower()) else 'entry')
         corg = r[5] if len(r) > 5 and r[5] else 'bellwether'
+        fdbs = _parse_face_dbs(r[6] if len(r) > 6 else '[]')
         cams[r[0]] = {
             'id': r[0],
             'name': r[1],
             'location': r[2],
             'rtsp': r[3],
             'role': crole,
-            'org_id': corg
+            'org_id': corg,
+            'face_dbs': fdbs,
         }
     return cams
 
@@ -267,57 +412,12 @@ MIME_TYPES = {
 
 def init_db():
     conn = sqlite3.connect(DB_PATH, timeout=20.0)
-    cur = conn.cursor()
     try:
-        cur.execute('PRAGMA journal_mode = WAL;')
-        cur.execute('PRAGMA busy_timeout = 5000;')
+        conn.execute('PRAGMA journal_mode = WAL;')
+        conn.execute('PRAGMA busy_timeout = 5000;')
     except Exception:
         pass
-    cur.execute('''
-        CREATE TABLE IF NOT EXISTS unique_visitors (
-            id TEXT PRIMARY KEY,
-            gender TEXT,
-            gender_confidence REAL,
-            age INTEGER,
-            embedding_json TEXT,
-            photo_b64 TEXT,
-            crops_json TEXT,
-            first_seen TEXT,
-            last_seen TEXT,
-            total_sightings INTEGER DEFAULT 1,
-            last_camera TEXT,
-            is_blacklisted INTEGER DEFAULT 0,
-            blacklist_reason TEXT
-        )
-    ''')
-    for col in [
-        ('crops_json', 'TEXT'),
-        ('embeddings_blob', 'BLOB'),
-        ('gender_locked', 'INTEGER DEFAULT 0'),
-        ('previous_camera', 'TEXT'),
-        ('previous_camera_name', 'TEXT'),
-        ('emp_code', 'TEXT'),
-        ('name', 'TEXT'),
-        ('department', "TEXT DEFAULT 'Staff'"),
-        ('designation', "TEXT DEFAULT 'Staff Member'"),
-        ('is_enrolled', 'INTEGER DEFAULT 0'),
-        ('enrollment_date', 'TEXT'),
-        ('org_id', "TEXT DEFAULT 'medanta'"),
-        ('restricted_cameras', "TEXT DEFAULT '[]'"),
-        ('shift_name', "TEXT DEFAULT 'General Shift'"),
-        ('shift_start', "TEXT DEFAULT '09:00'"),
-        ('shift_end', "TEXT DEFAULT '18:00'"),
-        ('early_threshold_mins', 'INTEGER DEFAULT 30'),
-        ('is_ignored', 'INTEGER DEFAULT 0')
-    ]:
-        try:
-            cur.execute(f'ALTER TABLE unique_visitors ADD COLUMN {col[0]} {col[1]}')
-        except Exception:
-            pass
-    try:
-        cur.execute("UPDATE unique_visitors SET org_id = 'medanta' WHERE org_id IS NULL OR org_id = ''")
-    except Exception:
-        pass
+    cur = _ensure_unique_visitors_schema(conn)
 
     cur.execute('''
         CREATE TABLE IF NOT EXISTS visitor_sightings (
@@ -431,7 +531,6 @@ def init_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_da_emp_date ON daily_attendance (employee_id, date)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_da_date ON daily_attendance (date)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_da_status ON daily_attendance (status)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_uv_emp_code ON unique_visitors (emp_code)")
 
     for col in [
         ('is_early_checkin', 'INTEGER DEFAULT 0'),
@@ -575,7 +674,7 @@ def bbox_iou(boxA, boxB) -> float:
 # ── Camera Stream Pipeline (Concurrent Multi-Camera Worker) ────────────────
 
 class CameraStreamPipeline:
-    def __init__(self, camera_id: str, name: str, location: str, rtsp_url: str, engine, role: str = 'entry', org_id: str = None):
+    def __init__(self, camera_id: str, name: str, location: str, rtsp_url: str, engine, role: str = 'entry', org_id: str = None, face_dbs: list = None):
         self.camera_id = camera_id
         self.name = name
         self.location = location
@@ -583,6 +682,10 @@ class CameraStreamPipeline:
         self.engine = engine
         self.role = role or ('exit' if ('exit' in camera_id.lower() or 'exit' in name.lower()) else 'entry')
         self.org_id = org_id or CAMERA_SOURCES.get(camera_id, {}).get('org_id') or 'bellwether'
+        if face_dbs is not None:
+            self.face_dbs = _parse_face_dbs(face_dbs)
+        else:
+            self.face_dbs = _parse_face_dbs(CAMERA_SOURCES.get(camera_id, {}).get('face_dbs'))
 
         self.lock = threading.Condition()
         self.running = True
@@ -619,6 +722,12 @@ class CameraStreamPipeline:
     def get_org_id(self):
         cam_info = CAMERA_SOURCES.get(self.camera_id, {})
         return cam_info.get('org_id') or getattr(self, 'org_id', None) or self.engine.get_active_org()
+
+    def get_face_dbs(self):
+        cam_info = CAMERA_SOURCES.get(self.camera_id, {})
+        if 'face_dbs' in cam_info:
+            return _parse_face_dbs(cam_info.get('face_dbs'))
+        return _parse_face_dbs(getattr(self, 'face_dbs', []))
 
     def stop(self):
         self.running = False
@@ -1065,13 +1174,14 @@ class CameraStreamPipeline:
                 print(f"[CAM {self.camera_id} LOOP RECOVERED]:", err)
                 time.sleep(0.04)
 
-    def _enqueue_recog_job(self, track_id: int, trk: dict, snapshots: list, is_final: bool, cam_org: str, cam_role: str, is_exit_camera: bool, frame_h: int, frame_w: int):
+    def _enqueue_recog_job(self, track_id: int, trk: dict, snapshots: list, is_final: bool, cam_org: str, cam_role: str, is_exit_camera: bool, frame_h: int, frame_w: int, cam_face_dbs: list = None):
         """Enqueue a track recognition snapshot batch without raising on a full queue."""
         try:
             self.engine.capture_queue.put_nowait({
                 'pipeline': self, 'track_id': track_id, 'track_ref': trk,
                 'snapshots': list(snapshots), 'is_final': is_final,
-                'org_id': cam_org, 'camera_id': self.camera_id,
+                'org_id': cam_org, 'face_dbs': _parse_face_dbs(cam_face_dbs),
+                'camera_id': self.camera_id,
                 'camera_name': self.name, 'camera_role': cam_role,
                 'is_exit_camera': is_exit_camera,
                 'frame_h': frame_h, 'frame_w': frame_w,
@@ -1125,6 +1235,7 @@ class CameraStreamPipeline:
 
         is_exit_camera = (getattr(self, 'role', None) == 'exit') if getattr(self, 'role', None) else ('exit' in self.camera_id.lower() or 'exit' in self.name.lower())
         cam_org = self.get_org_id()
+        cam_face_dbs = self.get_face_dbs()
 
         # Stage 1: Fast Zero-Drop Face Capture & Track Continuity (No ONNX recognition in camera loop)
         H_f, W_f = frame.shape[:2]
@@ -1315,13 +1426,13 @@ class CameraStreamPipeline:
                     trk['early_dispatched'] = True
                     trk['dispatched_rank'] = best_s['snap_rank']
                     trk['last_dispatch_epoch'] = now_epoch
-                    self._enqueue_recog_job(track_id, trk, snaps, False, cam_org, cam_role_val, is_exit_camera, H_f, W_f)
+                    self._enqueue_recog_job(track_id, trk, snaps, False, cam_org, cam_role_val, is_exit_camera, H_f, W_f, cam_face_dbs)
                 elif trk.get('early_dispatched') and not trk.get('matched_ever') and not trk.get('upgrade_dispatched'):
                     if (now_epoch - trk.get('last_dispatch_epoch', 0)) >= 0.18 and (len(snaps) >= 2 or best_s['snap_rank'] > trk.get('dispatched_rank', 0) * 1.12):
                         trk['upgrade_dispatched'] = True
                         trk['dispatched_rank'] = best_s['snap_rank']
                         trk['last_dispatch_epoch'] = now_epoch
-                        self._enqueue_recog_job(track_id, trk, snaps, False, cam_org, cam_role_val, is_exit_camera, H_f, W_f)
+                        self._enqueue_recog_job(track_id, trk, snaps, False, cam_org, cam_role_val, is_exit_camera, H_f, W_f, cam_face_dbs)
 
         # Age out stale tracks and guarantee final best-frame recognition dispatch for unresolved tracks
         stale_ids = []
@@ -1338,7 +1449,7 @@ class CameraStreamPipeline:
                 self.recently_closed_tracks.append(popped)
                 if not popped.get('matched_ever') and popped.get('top_snapshots') and not popped.get('final_dispatched'):
                     popped['final_dispatched'] = True
-                    self._enqueue_recog_job(tid, popped, popped['top_snapshots'], True, cam_org, cam_role_val, is_exit_camera, H_f, W_f)
+                    self._enqueue_recog_job(tid, popped, popped['top_snapshots'], True, cam_org, cam_role_val, is_exit_camera, H_f, W_f, cam_face_dbs)
 
         # Render Bounding Boxes & HUD from Active Tracks (boxes always emitted for WebRTC; pixels drawn only when HUD/MJPEG viewed)
         current_hud_boxes = []
@@ -1693,7 +1804,9 @@ class FaceTrackerEngine:
         self.daily_hot_by_org = {}
 
         # Lock-free immutable employee search snapshots + legacy matrix mirrors
+        self.face_db_specs = _discover_face_db_specs()
         self.emp_index_by_org = {}
+        self.emp_index_by_db_org = {}
         self.gallery_matrix = None
         self.gallery_index = []
         self.org_gallery_cache = {}
@@ -1741,11 +1854,95 @@ class FaceTrackerEngine:
                 self.pipelines[cam_id] = CameraStreamPipeline(
                     cam_id, cam_info['name'], cam_info['location'], cam_info['rtsp'], self,
                     role=cam_info.get('role', 'exit' if ('exit' in cam_id.lower() or 'exit' in cam_info['name'].lower()) else 'entry'),
-                    org_id=cam_info.get('org_id', 'bellwether')
+                    org_id=cam_info.get('org_id', 'bellwether'),
+                    face_dbs=cam_info.get('face_dbs', [])
                 )
-                print(f"[PIPELINE STARTED] {cam_id} -> {cam_info['name']} ({cam_info['rtsp']})")
+                print(f"[PIPELINE STARTED] {cam_id} -> {cam_info['name']} ({cam_info['rtsp']}) dbs={cam_info.get('face_dbs') or ['all']}")
             except Exception as e:
                 print(f"Failed to start pipeline for {cam_id}:", e)
+
+    def _get_face_db_specs(self) -> list:
+        """Return live discovered list of face database specs (refreshing disk scan safely)."""
+        specs = _discover_face_db_specs()
+        self.face_db_specs = specs
+        return specs
+
+    def _get_face_db_path_for_key(self, db_key: str = None) -> str:
+        """Resolve a face DB key/filename to its filesystem SQLite path (defaults to DB_PATH)."""
+        k = _extract_face_db_key(db_key)
+        if not k or k == 'default':
+            return str(Path(DB_PATH).resolve())
+        for sp in self._get_face_db_specs():
+            if sp['key'] == k:
+                return sp['path']
+        return str((DATA_DIR / f"{k}_face.db").resolve())
+
+    def _get_visitor_db_path(self, visitor_id: str = None) -> str:
+        """Return the owning SQLite DB path for a visitor_id, defaulting to DB_PATH."""
+        if visitor_id:
+            v = self.unique_cache_by_id.get(visitor_id)
+            if v and v.get('db_path'):
+                return v['db_path']
+        return str(Path(DB_PATH).resolve())
+
+    def _query_unique_visitor_row(self, sql: str, params: tuple, visitor_id: str = None):
+        """Run a single-row unique_visitors SELECT against owner DB first, falling back across DBs."""
+        ordered_paths = []
+        if visitor_id:
+            ordered_paths.append(self._get_visitor_db_path(visitor_id))
+        for sp in self._get_face_db_specs():
+            if sp['path'] not in ordered_paths:
+                ordered_paths.append(sp['path'])
+        for dbp in ordered_paths:
+            if not os.path.exists(dbp):
+                continue
+            conn = None
+            try:
+                conn = sqlite3.connect(dbp, timeout=5.0)
+                row = conn.execute(sql, params).fetchone()
+                if row is not None:
+                    return row
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return None
+
+    def get_face_dbs(self, org_id: str = None) -> list:
+        """Return available branch face databases with per-org employee counts for UI selection."""
+        specs = self._get_face_db_specs()
+        has_branch_dbs = any(not sp['is_primary'] for sp in specs)
+        with self.matrix_lock:
+            members = list(self.unique_cache)
+        counts_by_db = {}
+        total_by_db = {}
+        for v in members:
+            dk = v.get('db_key') or 'default'
+            total_by_db[dk] = total_by_db.get(dk, 0) + 1
+            if not org_id or org_id == 'all' or self.is_org_match(org_id, v.get('org_id')):
+                counts_by_db[dk] = counts_by_db.get(dk, 0) + 1
+        result = []
+        for sp in specs:
+            dk = sp['key']
+            org_cnt = counts_by_db.get(dk, 0)
+            tot_cnt = total_by_db.get(dk, 0)
+            # Hide empty primary face_tracker.db when branch *_face.db files are present
+            if sp['is_primary'] and has_branch_dbs and org_cnt == 0:
+                continue
+            result.append({
+                'id': dk,
+                'key': dk,
+                'filename': sp['filename'],
+                'label': sp['label'],
+                'count': org_cnt,
+                'total_count': tot_cnt,
+                'is_primary': sp['is_primary'],
+            })
+        return result
 
     def get_pipeline(self, camera_id=None):
         if camera_id and camera_id in self.pipelines:
@@ -2703,7 +2900,7 @@ class FaceTrackerEngine:
         return {'photo_b64': p_b64, 'crops': crops}
 
     def _get_employee_photo_row(self, employee_id: str) -> dict:
-        """Lazily load and LRU-cache photo_b64 + crops list from DB for a single employee."""
+        """Lazily load and LRU-cache photo_b64 + crops list from owning DB for a single employee."""
         if not employee_id:
             return {'photo_b64': '', 'crops': []}
         with self._emp_photo_cache_lock:
@@ -2712,23 +2909,13 @@ class FaceTrackerEngine:
                 self._emp_photo_cache.move_to_end(employee_id)
                 return cached
         res = {'photo_b64': '', 'crops': []}
-        conn = None
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=5.0)
-            row = conn.execute(
-                "SELECT photo_b64, crops_json FROM unique_visitors WHERE id = ? LIMIT 1",
-                (employee_id,)
-            ).fetchone()
-            if row:
-                res = self._parse_photo_and_crops_row(row[0], row[1])
-        except Exception:
-            pass
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        row = self._query_unique_visitor_row(
+            "SELECT photo_b64, crops_json FROM unique_visitors WHERE id = ? LIMIT 1",
+            (employee_id,),
+            visitor_id=employee_id,
+        )
+        if row:
+            res = self._parse_photo_and_crops_row(row[0], row[1])
         with self._emp_photo_cache_lock:
             self._emp_photo_cache[employee_id] = res
             self._emp_photo_cache.move_to_end(employee_id)
@@ -2737,7 +2924,7 @@ class FaceTrackerEngine:
         return res
 
     def _get_employee_photos_batch(self, employee_ids: list) -> dict:
-        """Lazily fetch photo_b64 + crops for a paginated slice of employee IDs using LRU cache + batched SQL."""
+        """Lazily fetch photo_b64 + crops across branch face DBs using LRU cache + batched SQL."""
         out = {}
         missing = []
         with self._emp_photo_cache_lock:
@@ -2751,28 +2938,34 @@ class FaceTrackerEngine:
                 else:
                     missing.append(eid)
         if missing:
-            conn = None
-            try:
-                conn = sqlite3.connect(DB_PATH, timeout=10.0)
-                cur = conn.cursor()
-                unique_missing = list(dict.fromkeys(missing))
-                for start in range(0, len(unique_missing), 500):
-                    chunk = unique_missing[start:start + 500]
-                    ph = ",".join("?" for _ in chunk)
-                    rows = cur.execute(
-                        f"SELECT id, photo_b64, crops_json FROM unique_visitors WHERE id IN ({ph})",
-                        chunk
-                    ).fetchall()
-                    for eid_r, p_b64, c_json in rows:
-                        out[eid_r] = self._parse_photo_and_crops_row(p_b64, c_json)
-            except Exception:
-                pass
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+            by_db = {}
+            for eid in list(dict.fromkeys(missing)):
+                dbp = self._get_visitor_db_path(eid)
+                by_db.setdefault(dbp, []).append(eid)
+            for dbp, id_list in by_db.items():
+                if not os.path.exists(dbp):
+                    continue
+                conn = None
+                try:
+                    conn = sqlite3.connect(dbp, timeout=10.0)
+                    cur = conn.cursor()
+                    for start in range(0, len(id_list), 500):
+                        chunk = id_list[start:start + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        rows = cur.execute(
+                            f"SELECT id, photo_b64, crops_json FROM unique_visitors WHERE id IN ({ph})",
+                            chunk
+                        ).fetchall()
+                        for eid_r, p_b64, c_json in rows:
+                            out[eid_r] = self._parse_photo_and_crops_row(p_b64, c_json)
+                except Exception:
+                    pass
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
             with self._emp_photo_cache_lock:
                 for eid in missing:
                     entry = out.get(eid)
@@ -2944,7 +3137,7 @@ class FaceTrackerEngine:
                 self.async_db_execute("""
                     INSERT INTO unique_visitors (id, gender, gender_confidence, age, embedding_json, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, blacklist_reason, gender_locked, emp_code, name, department, designation, is_enrolled, org_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
-                """, p_rec)
+                """, p_rec, db_path=self._get_visitor_db_path(visitor_id))
             if p_sig:
                 self.async_db_execute("""
                     INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, face_b64, is_blacklisted, org_id)
@@ -2992,7 +3185,7 @@ class FaceTrackerEngine:
                 })
             self.async_db_execute("""
                 UPDATE unique_visitors SET previous_camera = ?, previous_camera_name = ?, last_camera = ?, last_seen = ? WHERE id = ?
-            """, (last_cam, prev_cam_name, cam_id, now_iso, visitor_id))
+            """, (last_cam, prev_cam_name, cam_id, now_iso, visitor_id), db_path=self._get_visitor_db_path(visitor_id))
             for k in list(self.active_camera_sessions.keys()):
                 if k[0] == visitor_id:
                     del self.active_camera_sessions[k]
@@ -3063,14 +3256,14 @@ class FaceTrackerEngine:
             consensus_gender = 'female' if female_score >= male_score else 'male'
             if consensus_gender != matched_visitor.get('gender') and not matched_visitor.get('gender_locked'):
                 matched_visitor['gender'] = consensus_gender
-                self.async_db_execute('UPDATE unique_visitors SET gender = ?, age = ?, last_seen = ? WHERE id = ?', (consensus_gender, age, now_iso, visitor_id))
+                self.async_db_execute('UPDATE unique_visitors SET gender = ?, age = ?, last_seen = ? WHERE id = ?', (consensus_gender, age, now_iso, visitor_id), db_path=self._get_visitor_db_path(visitor_id))
             total_votes = len(self.gender_votes[visitor_id])
             total_score = male_score + female_score
             if total_votes >= 25 and total_score > 0 and not matched_visitor.get('gender_locked'):
                 if max(male_score, female_score) / total_score >= 0.80:
                     self.locked_genders.add(visitor_id)
                     matched_visitor['gender_locked'] = True
-                    self.async_db_execute('UPDATE unique_visitors SET gender = ?, gender_locked = 1, last_seen = ? WHERE id = ?', (consensus_gender, now_iso, visitor_id))
+                    self.async_db_execute('UPDATE unique_visitors SET gender = ?, gender_locked = 1, last_seen = ? WHERE id = ?', (consensus_gender, now_iso, visitor_id), db_path=self._get_visitor_db_path(visitor_id))
             gender = matched_visitor.get('gender', 'male')
 
         if not EMPLOYEE_ONLY_MODE:
@@ -3186,9 +3379,10 @@ class FaceTrackerEngine:
                 for job_i, (job, (s_idx, e_idx)) in enumerate(zip(active_jobs, job_snap_slices)):
                     j_org = job.get('org_id')
                     j_exit = job.get('is_exit_camera', False)
+                    j_dbs = tuple(_parse_face_dbs(job.get('face_dbs')))
                     for k_i in range(s_idx, e_idx):
                         ig, gc, _ = genders[k_i]
-                        query_meta[k_i] = (ig, gc, j_exit, j_org)
+                        query_meta[k_i] = (ig, gc, j_exit, j_org, j_dbs)
                     valid_k = [k_i for k_i in range(s_idx, e_idx) if embs[k_i] is not None]
                     if len(valid_k) >= 2:
                         anchor_k = max(
@@ -3213,7 +3407,7 @@ class FaceTrackerEngine:
                                 q_pos = len(search_embs)
                                 search_embs.append(fused_vec)
                                 ig_a, gc_a, age_a = genders[anchor_k]
-                                query_meta.append((ig_a, gc_a, j_exit, j_org))
+                                query_meta.append((ig_a, gc_a, j_exit, j_org, j_dbs))
                                 fused_q_indices[job_i] = (q_pos, fused_vec, flat_snaps[anchor_k], (ig_a, gc_a, age_a), valid_k)
 
                 gallery_matches, full_sims_out = self.search_gallery_batch(
@@ -3226,6 +3420,7 @@ class FaceTrackerEngine:
                     if tref is not None and tref.get('matched_ever'):
                         continue
                     cam_org = job.get('org_id')
+                    cam_face_dbs = _parse_face_dbs(job.get('face_dbs'))
                     is_exit_camera = job.get('is_exit_camera', False)
 
                     best_match = None
@@ -3326,6 +3521,7 @@ class FaceTrackerEngine:
                             hint_vis is not None
                             and (hint_vis.get('is_enrolled') or not EMPLOYEE_ONLY_MODE)
                             and (not cam_org or cam_org == 'all' or self.is_org_match(cam_org, hint_vis.get('org_id')))
+                            and (not cam_face_dbs or hint_vis.get('db_key', 'default') in cam_face_dbs)
                         ):
                             h_embs = [ve for ve in hint_vis.get('embeddings', [hint_vis.get('embedding')]) if ve is not None]
                             q_vec = fused_q_indices[job_i][1] if job_i in fused_q_indices else embs[valid_k[0]]
@@ -3658,242 +3854,268 @@ class FaceTrackerEngine:
         self.unique_cache_by_id = {}
         self.locked_genders = set()
         expected_dim = 512 if getattr(self, 'arcface_sess', None) is not None else 128
-        blobs_to_persist = []
 
-        if EMPLOYEE_ONLY_MODE:
+        db_specs = self._get_face_db_specs()
+        # Load branch *_face.db first so dedicated branch profiles win if an ID overlaps primary DB
+        load_order = [sp for sp in db_specs if not sp['is_primary']] + [sp for sp in db_specs if sp['is_primary']]
+
+        for sp in load_order:
+            db_key = sp['key']
+            db_path_str = sp['path']
+            if not os.path.exists(db_path_str):
+                continue
+            conn_uv = None
+            blobs_to_persist = []
             try:
-                cur.execute('''
-                    SELECT id, gender, embedding_json, last_seen, embeddings_blob,
-                           CASE WHEN crops_json IS NOT NULL AND crops_json LIKE '%","%' THEN 1 ELSE 0 END AS has_multi,
-                           gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera,
-                           emp_code, name, department, designation, is_enrolled,
-                           COALESCE(org_id, 'medanta'), restricted_cameras,
-                           COALESCE(shift_name, 'General Shift'), COALESCE(shift_start, '09:00'),
-                           COALESCE(shift_end, '18:00'), COALESCE(early_threshold_mins, 30),
-                           COALESCE(is_ignored, 0)
-                    FROM unique_visitors
-                    WHERE COALESCE(is_enrolled, 0) = 1
-                ''')
-            except Exception:
-                cur.execute('''
-                    SELECT id, gender, embedding_json, last_seen, NULL, 0,
-                           gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera,
-                           emp_code, name, department, designation, is_enrolled,
-                           COALESCE(org_id, 'medanta'), restricted_cameras,
-                           'General Shift', '09:00', '18:00', 30, 0
-                    FROM unique_visitors
-                    WHERE COALESCE(is_enrolled, 0) = 1
-                ''')
-        else:
-            try:
-                cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera, emp_code, name, department, designation, is_enrolled, COALESCE(org_id, "medanta"), restricted_cameras, COALESCE(shift_name, "General Shift"), COALESCE(shift_start, "09:00"), COALESCE(shift_end, "18:00"), COALESCE(early_threshold_mins, 30), COALESCE(is_ignored, 0) FROM unique_visitors WHERE (photo_b64 IS NOT NULL AND photo_b64 != "") OR is_enrolled = 1 OR id LIKE "EMP-%"')
-            except Exception:
-                cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, 0, 0, NULL, "main", NULL, id, NULL, "General Staff", "Staff Member", 0, "medanta", "[]", "General Shift", "09:00", "18:00", 30, 0 FROM unique_visitors')
-
-        lazy_cur = conn.cursor() if EMPLOYEE_ONLY_MODE else None
-        for r in cur.fetchall():
-            vis_id = r[0]
-            db_is_bl = bool(r[7]) if len(r) > 7 and r[7] else False
-            is_blk = (vis_id in self.blacklisted_visitor_ids) or db_is_bl
-            if is_blk:
-                self.blacklisted_visitor_ids.add(vis_id)
-            reason = (r[8] if len(r) > 8 else None) or None
-            if is_blk and not reason:
-                for bl in self.watchlist_cache:
-                    if bl.get('alias') == vis_id or bl['name'] == vis_id:
-                        reason = bl['reason']
-                        break
-            is_locked = bool(r[6]) if len(r) > 6 and r[6] else False
-            if is_locked:
-                self.locked_genders.add(vis_id)
-
-            last_seen_epoch = 0.0
-            if r[3]:
-                try:
-                    last_seen_epoch = datetime.fromisoformat(r[3]).timestamp()
-                except Exception:
-                    last_seen_epoch = 0.0
-
-            emp_c = r[11] if len(r) > 11 and r[11] else vis_id
-            r_name = r[12] if len(r) > 12 else None
-            dept = r[13] if len(r) > 13 and r[13] else 'General Staff'
-            desig = r[14] if len(r) > 14 and r[14] else 'Staff Member'
-            enr = bool(r[15]) if len(r) > 15 and r[15] is not None else bool(r_name)
-            restr_raw = r[17] if len(r) > 17 and r[17] else '[]'
-            try:
-                restr_cams = json.loads(restr_raw) if isinstance(restr_raw, str) else list(restr_raw)
-            except Exception:
-                restr_cams = []
-
-            emb = None
-            vis_embeddings = []
-            vis_photo_idxs = []
-            ram_photo = None
-            ram_crops = None
-
-            if EMPLOYEE_ONLY_MODE:
-                raw_blob = r[4]
-                has_multi = bool(r[5])
-                if raw_blob:
+                conn_uv = sqlite3.connect(db_path_str, timeout=20.0)
+                cur_uv = _ensure_unique_visitors_schema(conn_uv)
+                if EMPLOYEE_ONLY_MODE:
                     try:
-                        arr = np.frombuffer(raw_blob, dtype=np.float32)
-                        if arr.size > 0 and (arr.size % expected_dim == 0):
-                            mat_b = arr.reshape(-1, expected_dim)
-                            for j in range(mat_b.shape[0]):
-                                ef = mat_b[j].copy()
-                                nv = float(np.linalg.norm(ef))
-                                if nv > 1e-6:
-                                    vis_embeddings.append((ef / nv).astype(np.float32))
-                                    vis_photo_idxs.append(j)
+                        cur_uv.execute('''
+                            SELECT id, gender, embedding_json, last_seen, embeddings_blob,
+                                   CASE WHEN crops_json IS NOT NULL AND crops_json LIKE '%","%' THEN 1 ELSE 0 END AS has_multi,
+                                   gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera,
+                                   emp_code, name, department, designation, is_enrolled,
+                                   COALESCE(org_id, 'medanta'), restricted_cameras,
+                                   COALESCE(shift_name, 'General Shift'), COALESCE(shift_start, '09:00'),
+                                   COALESCE(shift_end, '18:00'), COALESCE(early_threshold_mins, 30),
+                                   COALESCE(is_ignored, 0)
+                            FROM unique_visitors
+                            WHERE COALESCE(is_enrolled, 0) = 1
+                        ''')
                     except Exception:
-                        vis_embeddings = []
-                        vis_photo_idxs = []
-
-                if vis_embeddings:
-                    emb = vis_embeddings[0]
+                        cur_uv.execute('''
+                            SELECT id, gender, embedding_json, last_seen, NULL, 0,
+                                   gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera,
+                                   emp_code, name, department, designation, is_enrolled,
+                                   COALESCE(org_id, 'medanta'), restricted_cameras,
+                                   'General Shift', '09:00', '18:00', 30, 0
+                            FROM unique_visitors
+                            WHERE COALESCE(is_enrolled, 0) = 1
+                        ''')
                 else:
-                    if r[2]:
-                        try:
-                            emb = np.array(json.loads(r[2]), dtype=np.float32).flatten()
-                            if len(emb) != expected_dim:
-                                emb = None
-                            else:
-                                nv = float(np.linalg.norm(emb))
-                                emb = (emb / nv).astype(np.float32) if nv > 1e-6 else None
-                        except Exception:
-                            emb = None
+                    try:
+                        cur_uv.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera, emp_code, name, department, designation, is_enrolled, COALESCE(org_id, "medanta"), restricted_cameras, COALESCE(shift_name, "General Shift"), COALESCE(shift_start, "09:00"), COALESCE(shift_end, "18:00"), COALESCE(early_threshold_mins, 30), COALESCE(is_ignored, 0) FROM unique_visitors WHERE (photo_b64 IS NOT NULL AND photo_b64 != "") OR is_enrolled = 1 OR id LIKE "EMP-%"')
+                    except Exception:
+                        cur_uv.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, 0, 0, NULL, "main", NULL, id, NULL, "General Staff", "Staff Member", 0, "medanta", "[]", "General Shift", "09:00", "18:00", 30, 0 FROM unique_visitors')
 
-                    if (emb is None or has_multi) and lazy_cur is not None:
+                lazy_cur = conn_uv.cursor() if EMPLOYEE_ONLY_MODE else None
+                for r in cur_uv.fetchall():
+                    vis_id = r[0]
+                    if vis_id in self.unique_cache_by_id:
+                        continue
+                    db_is_bl = bool(r[7]) if len(r) > 7 and r[7] else False
+                    is_blk = (vis_id in self.blacklisted_visitor_ids) or db_is_bl
+                    if is_blk:
+                        self.blacklisted_visitor_ids.add(vis_id)
+                    reason = (r[8] if len(r) > 8 else None) or None
+                    if is_blk and not reason:
+                        for bl in self.watchlist_cache:
+                            if bl.get('alias') == vis_id or bl['name'] == vis_id:
+                                reason = bl['reason']
+                                break
+                    is_locked = bool(r[6]) if len(r) > 6 and r[6] else False
+                    if is_locked:
+                        self.locked_genders.add(vis_id)
+
+                    last_seen_epoch = 0.0
+                    if r[3]:
                         try:
-                            prow = lazy_cur.execute(
-                                "SELECT photo_b64, crops_json FROM unique_visitors WHERE id = ? LIMIT 1",
-                                (vis_id,)
-                            ).fetchone()
+                            last_seen_epoch = datetime.fromisoformat(r[3]).timestamp()
                         except Exception:
-                            prow = None
-                        if prow:
-                            parsed = self._parse_photo_and_crops_row(prow[0], prow[1])
-                            crops_local = parsed.get('crops') or []
-                            if emb is None:
-                                for c_i, c_img in enumerate(crops_local[:6]):
-                                    c_emb = self._extract_crop_embedding(c_img)
-                                    if c_emb is not None and len(c_emb.flatten()) == expected_dim:
-                                        cf = c_emb.flatten().astype(np.float32)
-                                        nv = float(np.linalg.norm(cf))
+                            last_seen_epoch = 0.0
+
+                    emp_c = r[11] if len(r) > 11 and r[11] else vis_id
+                    r_name = r[12] if len(r) > 12 else None
+                    dept = r[13] if len(r) > 13 and r[13] else 'General Staff'
+                    desig = r[14] if len(r) > 14 and r[14] else 'Staff Member'
+                    enr = bool(r[15]) if len(r) > 15 and r[15] is not None else bool(r_name)
+                    restr_raw = r[17] if len(r) > 17 and r[17] else '[]'
+                    try:
+                        restr_cams = json.loads(restr_raw) if isinstance(restr_raw, str) else list(restr_raw)
+                    except Exception:
+                        restr_cams = []
+
+                    emb = None
+                    vis_embeddings = []
+                    vis_photo_idxs = []
+                    ram_photo = None
+                    ram_crops = None
+
+                    if EMPLOYEE_ONLY_MODE:
+                        raw_blob = r[4]
+                        has_multi = bool(r[5])
+                        if raw_blob:
+                            try:
+                                arr = np.frombuffer(raw_blob, dtype=np.float32)
+                                if arr.size > 0 and (arr.size % expected_dim == 0):
+                                    mat_b = arr.reshape(-1, expected_dim)
+                                    for j in range(mat_b.shape[0]):
+                                        ef = mat_b[j].copy()
+                                        nv = float(np.linalg.norm(ef))
                                         if nv > 1e-6:
-                                            emb = (cf / nv).astype(np.float32)
-                                            vis_embeddings.append(emb)
-                                            vis_photo_idxs.append(c_i)
-                                            break
-                            else:
+                                            vis_embeddings.append((ef / nv).astype(np.float32))
+                                            vis_photo_idxs.append(j)
+                            except Exception:
+                                vis_embeddings = []
+                                vis_photo_idxs = []
+
+                        if vis_embeddings:
+                            emb = vis_embeddings[0]
+                        else:
+                            if r[2]:
+                                try:
+                                    emb = np.array(json.loads(r[2]), dtype=np.float32).flatten()
+                                    if len(emb) != expected_dim:
+                                        emb = None
+                                    else:
+                                        nv = float(np.linalg.norm(emb))
+                                        emb = (emb / nv).astype(np.float32) if nv > 1e-6 else None
+                                except Exception:
+                                    emb = None
+
+                            if (emb is None or has_multi) and lazy_cur is not None:
+                                try:
+                                    prow = lazy_cur.execute(
+                                        "SELECT photo_b64, crops_json FROM unique_visitors WHERE id = ? LIMIT 1",
+                                        (vis_id,)
+                                    ).fetchone()
+                                except Exception:
+                                    prow = None
+                                if prow:
+                                    parsed = self._parse_photo_and_crops_row(prow[0], prow[1])
+                                    crops_local = parsed.get('crops') or []
+                                    if emb is None:
+                                        for c_i, c_img in enumerate(crops_local[:6]):
+                                            c_emb = self._extract_crop_embedding(c_img)
+                                            if c_emb is not None and len(c_emb.flatten()) == expected_dim:
+                                                cf = c_emb.flatten().astype(np.float32)
+                                                nv = float(np.linalg.norm(cf))
+                                                if nv > 1e-6:
+                                                    emb = (cf / nv).astype(np.float32)
+                                                    vis_embeddings.append(emb)
+                                                    vis_photo_idxs.append(c_i)
+                                                    break
+                                    else:
+                                        vis_embeddings = [emb]
+                                        vis_photo_idxs = [0]
+                                    if emb is not None and (is_blk or enr):
+                                        for c_i, c_img in enumerate(crops_local[:8]):
+                                            if c_i in vis_photo_idxs or not c_img:
+                                                continue
+                                            c_emb = self._extract_crop_embedding(c_img, anchor_emb=emb)
+                                            if c_emb is not None:
+                                                cf = c_emb.flatten().astype(np.float32)
+                                                if len(cf) == expected_dim:
+                                                    nv = float(np.linalg.norm(cf))
+                                                    if nv > 1e-6:
+                                                        cf = (cf / nv).astype(np.float32)
+                                                        if float(np.dot(cf, emb)) >= 0.58:
+                                                            if not any(float(np.dot(cf, exist_e)) > 0.98 for exist_e in vis_embeddings):
+                                                                vis_embeddings.append(cf)
+                                                                vis_photo_idxs.append(c_i)
+
+                            if emb is not None and not vis_embeddings:
                                 vis_embeddings = [emb]
                                 vis_photo_idxs = [0]
-                            if emb is not None and (is_blk or enr):
-                                for c_i, c_img in enumerate(crops_local[:8]):
-                                    if c_i in vis_photo_idxs or not c_img:
+
+                            if vis_embeddings:
+                                packed = np.stack(vis_embeddings, axis=0).astype(np.float32).tobytes()
+                                blobs_to_persist.append((packed, json.dumps(vis_embeddings[0].tolist()), vis_id))
+                    else:
+                        emb = np.array(json.loads(r[2]), dtype=np.float32) if r[2] else None
+                        crops = json.loads(r[5]) if r[5] else ([r[4]] if r[4] else [])
+                        ram_photo = r[4]
+                        ram_crops = crops
+                        if emb is not None:
+                            emb = emb.flatten()
+                            if len(emb) != expected_dim:
+                                re_extracted = None
+                                for c_img in crops[:4]:
+                                    c_emb = self._extract_crop_embedding(c_img)
+                                    if c_emb is not None and len(c_emb.flatten()) == expected_dim:
+                                        re_extracted = c_emb.flatten()
+                                        break
+                                emb = re_extracted
+                        elif crops:
+                            for c_img in crops[:4]:
+                                c_emb = self._extract_crop_embedding(c_img)
+                                if c_emb is not None and len(c_emb.flatten()) == expected_dim:
+                                    emb = c_emb.flatten()
+                                    break
+                        if emb is not None:
+                            vis_embeddings = [emb]
+                            vis_photo_idxs = [0]
+                            if is_blk or enr:
+                                for c_i, c_img in enumerate(crops[:8]):
+                                    if not c_img or c_img == r[4]:
                                         continue
                                     c_emb = self._extract_crop_embedding(c_img, anchor_emb=emb)
                                     if c_emb is not None:
-                                        cf = c_emb.flatten().astype(np.float32)
-                                        if len(cf) == expected_dim:
-                                            nv = float(np.linalg.norm(cf))
-                                            if nv > 1e-6:
-                                                cf = (cf / nv).astype(np.float32)
-                                                if float(np.dot(cf, emb)) >= 0.58:
-                                                    if not any(float(np.dot(cf, exist_e)) > 0.98 for exist_e in vis_embeddings):
-                                                        vis_embeddings.append(cf)
-                                                        vis_photo_idxs.append(c_i)
+                                        c_emb = c_emb.flatten()
+                                        if len(c_emb) == expected_dim:
+                                            if float(np.dot(c_emb, emb)) >= 0.58:
+                                                if not any((exist_e.shape == c_emb.shape and np.dot(c_emb, exist_e) > 0.98) for exist_e in vis_embeddings):
+                                                    vis_embeddings.append(c_emb)
+                                                    vis_photo_idxs.append(c_i)
 
-                    if emb is not None and not vis_embeddings:
-                        vis_embeddings = [emb]
-                        vis_photo_idxs = [0]
+                    if emb is not None and vis_embeddings:
+                        vis_obj = {
+                            'id': vis_id,
+                            'emp_code': emp_c,
+                            'name': r_name,
+                            'department': dept,
+                            'designation': desig,
+                            'is_enrolled': enr,
+                            'gender': r[1],
+                            'gender_locked': is_locked,
+                            'embedding': emb,
+                            'embeddings': vis_embeddings,
+                            'embedding_photo_idxs': vis_photo_idxs,
+                            'last_seen': r[3],
+                            'last_seen_epoch': last_seen_epoch,
+                            'is_blacklisted': is_blk,
+                            'blacklist_reason': reason,
+                            'photo_b64': ram_photo,
+                            'crops': ram_crops,
+                            'last_camera': r[9] if len(r) > 9 else 'main',
+                            'previous_camera': r[10] if len(r) > 10 else None,
+                            'org_id': r[16] if len(r) > 16 and r[16] else 'bellwether',
+                            'db_key': db_key,
+                            'db_path': db_path_str,
+                            'restricted_cameras': restr_cams,
+                            'shift_name': r[18] if len(r) > 18 and r[18] else 'General Shift',
+                            'shift_start': r[19] if len(r) > 19 and r[19] else '09:00',
+                            'shift_end': r[20] if len(r) > 20 and r[20] else '18:00',
+                            'early_threshold_mins': int(r[21]) if len(r) > 21 and r[21] is not None else 30,
+                            'is_ignored': bool(r[22]) if len(r) > 22 and r[22] is not None else False,
+                            'today_date': get_ist_date_str(),
+                            'today_check_in': None,
+                            'today_check_out': None,
+                            'today_status': 'NOT CHECKED IN',
+                            'is_checkout_verified': False
+                        }
+                        self.unique_cache.append(vis_obj)
+                        self.unique_cache_by_id[vis_id] = vis_obj
 
-                    if vis_embeddings:
-                        packed = np.stack(vis_embeddings, axis=0).astype(np.float32).tobytes()
-                        blobs_to_persist.append((packed, json.dumps(vis_embeddings[0].tolist()), vis_id))
-            else:
-                emb = np.array(json.loads(r[2]), dtype=np.float32) if r[2] else None
-                crops = json.loads(r[5]) if r[5] else ([r[4]] if r[4] else [])
-                ram_photo = r[4]
-                ram_crops = crops
-                if emb is not None:
-                    emb = emb.flatten()
-                    if len(emb) != expected_dim:
-                        re_extracted = None
-                        for c_img in crops[:4]:
-                            c_emb = self._extract_crop_embedding(c_img)
-                            if c_emb is not None and len(c_emb.flatten()) == expected_dim:
-                                re_extracted = c_emb.flatten()
-                                break
-                        emb = re_extracted
-                elif crops:
-                    for c_img in crops[:4]:
-                        c_emb = self._extract_crop_embedding(c_img)
-                        if c_emb is not None and len(c_emb.flatten()) == expected_dim:
-                            emb = c_emb.flatten()
-                            break
-                if emb is not None:
-                    vis_embeddings = [emb]
-                    vis_photo_idxs = [0]
-                    if is_blk or enr:
-                        for c_i, c_img in enumerate(crops[:8]):
-                            if not c_img or c_img == r[4]:
-                                continue
-                            c_emb = self._extract_crop_embedding(c_img, anchor_emb=emb)
-                            if c_emb is not None:
-                                c_emb = c_emb.flatten()
-                                if len(c_emb) == expected_dim:
-                                    if float(np.dot(c_emb, emb)) >= 0.58:
-                                        if not any((exist_e.shape == c_emb.shape and np.dot(c_emb, exist_e) > 0.98) for exist_e in vis_embeddings):
-                                            vis_embeddings.append(c_emb)
-                                            vis_photo_idxs.append(c_i)
-
-            if emb is not None and vis_embeddings:
-                vis_obj = {
-                    'id': vis_id,
-                    'emp_code': emp_c,
-                    'name': r_name,
-                    'department': dept,
-                    'designation': desig,
-                    'is_enrolled': enr,
-                    'gender': r[1],
-                    'gender_locked': is_locked,
-                    'embedding': emb,
-                    'embeddings': vis_embeddings,
-                    'embedding_photo_idxs': vis_photo_idxs,
-                    'last_seen': r[3],
-                    'last_seen_epoch': last_seen_epoch,
-                    'is_blacklisted': is_blk,
-                    'blacklist_reason': reason,
-                    'photo_b64': ram_photo,
-                    'crops': ram_crops,
-                    'last_camera': r[9] if len(r) > 9 else 'main',
-                    'previous_camera': r[10] if len(r) > 10 else None,
-                    'org_id': r[16] if len(r) > 16 and r[16] else 'bellwether',
-                    'restricted_cameras': restr_cams,
-                    'shift_name': r[18] if len(r) > 18 and r[18] else 'General Shift',
-                    'shift_start': r[19] if len(r) > 19 and r[19] else '09:00',
-                    'shift_end': r[20] if len(r) > 20 and r[20] else '18:00',
-                    'early_threshold_mins': int(r[21]) if len(r) > 21 and r[21] is not None else 30,
-                    'is_ignored': bool(r[22]) if len(r) > 22 and r[22] is not None else False,
-                    'today_date': get_ist_date_str(),
-                    'today_check_in': None,
-                    'today_check_out': None,
-                    'today_status': 'NOT CHECKED IN',
-                    'is_checkout_verified': False
-                }
-                self.unique_cache.append(vis_obj)
-                self.unique_cache_by_id[vis_id] = vis_obj
-
-        if blobs_to_persist:
-            try:
-                cur.executemany(
-                    "UPDATE unique_visitors SET embeddings_blob = ?, embedding_json = COALESCE(NULLIF(embedding_json, ''), ?) WHERE id = ?",
-                    blobs_to_persist
-                )
-                conn.commit()
-            except Exception as _bp_err:
-                print("[BLOBS BACKFILL WARN]:", _bp_err)
+                if blobs_to_persist:
+                    try:
+                        cur_uv.executemany(
+                            "UPDATE unique_visitors SET embeddings_blob = ?, embedding_json = COALESCE(NULLIF(embedding_json, ''), ?) WHERE id = ?",
+                            blobs_to_persist
+                        )
+                        conn_uv.commit()
+                    except Exception as _bp_err:
+                        print(f"[BLOBS BACKFILL WARN ({sp['filename']})]:", _bp_err)
+                print(f"[FACE DB LOADED] {sp['filename']} (key={db_key}) -> total cached={len(self.unique_cache)}")
+            except Exception as _db_load_err:
+                print(f"[FACE DB LOAD ERROR ({sp['filename']})]:", _db_load_err)
+            finally:
+                if conn_uv is not None:
+                    try:
+                        conn_uv.close()
+                    except Exception:
+                        pass
 
         # Seed today's active check-in attendance records (& hot cache only when not EMPLOYEE_ONLY_MODE)
         try:
@@ -3979,19 +4201,20 @@ class FaceTrackerEngine:
         except Exception as e:
             print("Failed to seed today attendance cache:", e)
 
-        # Seed recent cross-camera transits from database history
+        # Seed recent cross-camera transits from database history (resolved cleanly across DBs in memory)
         try:
             cur.execute('''
-                SELECT s1.visitor_id, s1.camera_id, s1.timestamp, s2.camera_id, s2.timestamp,
-                       u.gender, u.age, u.photo_b64
+                SELECT s1.visitor_id, s1.camera_id, s1.timestamp, s2.camera_id, s2.timestamp
                 FROM visitor_sightings s1
                 JOIN visitor_sightings s2 ON s1.visitor_id = s2.visitor_id AND s1.camera_id != s2.camera_id AND s2.timestamp > s1.timestamp
-                JOIN unique_visitors u ON s1.visitor_id = u.id
-                ORDER BY s2.timestamp DESC LIMIT 15
+                ORDER BY s2.timestamp DESC LIMIT 30
             ''')
             seen_pairs = set()
             for r in cur.fetchall():
-                vid, c1, t1, c2, t2, g, a, p = r
+                vid, c1, t1, c2, t2 = r
+                u_mem = self.unique_cache_by_id.get(vid)
+                if not u_mem:
+                    continue
                 pair_key = (vid, c1, c2)
                 if pair_key in seen_pairs:
                     continue
@@ -4003,16 +4226,18 @@ class FaceTrackerEngine:
                 mins = max(1, int((dt2 - dt1).total_seconds() / 60))
                 self.recent_transits.append({
                     'visitor_id': vid,
-                    'gender': g,
-                    'age': a,
+                    'gender': u_mem.get('gender'),
+                    'age': u_mem.get('age', 28),
                     'from_camera': c1,
                     'from_camera_name': cam1_obj.get('name', c1),
                     'to_camera': c2,
                     'to_camera_name': cam2_obj.get('name', c2),
                     'dwell_mins': mins,
                     'timestamp': t2,
-                    'photo_b64': p
+                    'photo_b64': self._get_employee_photo(vid, 0) if len(self.recent_transits) < 10 else ''
                 })
+                if len(self.recent_transits) >= 15:
+                    break
         except Exception as e:
             print("Error loading initial transits:", e)
 
@@ -4025,11 +4250,12 @@ class FaceTrackerEngine:
         emp_vec_total = len(self.emp_index_by_org.get('all', {}).get('index', []))
         print(f"[CACHE MATRIX READY] {emp_vec_total} gallery vectors (EMPLOYEE_ONLY={EMPLOYEE_ONLY_MODE}), {hot_vec_total} 1-day hot vectors, {len(self.watchlist_index)} watchlist vectors indexed!")
 
-    def _safe_db_write(self, statements: list):
-        """Execute a list of (sql, params) statements safely with WAL retries."""
+    def _safe_db_write(self, statements: list, db_path: str = None):
+        """Execute a list of (sql, params) statements safely against target DB with WAL retries."""
+        target_db = str(db_path or DB_PATH)
         for attempt in range(5):
             try:
-                conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                conn = sqlite3.connect(target_db, timeout=30.0)
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA synchronous=NORMAL")
@@ -4043,18 +4269,18 @@ class FaceTrackerEngine:
                 if "locked" in str(e).lower() and attempt < 4:
                     time.sleep(0.08 * (attempt + 1))
                     continue
-                print("[SAFE DB WRITE ERROR]:", e)
+                print(f"[SAFE DB WRITE ERROR ({target_db})]:", e)
                 break
             except Exception as e:
-                print("[SAFE DB WRITE UNEXPECTED ERROR]:", e)
+                print(f"[SAFE DB WRITE UNEXPECTED ERROR ({target_db})]:", e)
                 break
         # Fallback: queue to background db writer
         for sql, params in statements:
-            self.async_db_execute(sql, params)
+            self.async_db_execute(sql, params, db_path=target_db)
         return False
 
     def _db_writer_loop(self):
-        conn = None
+        conns = {}
         while self.running:
             try:
                 task = self.db_queue.get(timeout=0.5)
@@ -4068,42 +4294,52 @@ class FaceTrackerEngine:
                             batch.append(next_task)
                     except queue.Empty:
                         break
-                if conn is None:
-                    try:
-                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
-                        conn.execute("PRAGMA journal_mode=WAL")
-                        conn.execute("PRAGMA busy_timeout=30000")
-                        conn.execute("PRAGMA synchronous=NORMAL")
-                    except Exception:
-                        conn = None
-                if conn:
-                    try:
-                        cur = conn.cursor()
-                        cur.execute("BEGIN TRANSACTION")
-                        for sql, params in batch:
-                            cur.execute(sql, params)
-                        conn.commit()
-                    except Exception as e:
+                by_db = {}
+                for item in batch:
+                    if len(item) >= 3 and item[2]:
+                        tpath = str(item[2])
+                    else:
+                        tpath = str(DB_PATH)
+                    by_db.setdefault(tpath, []).append((item[0], item[1]))
+                for tpath, stmts in by_db.items():
+                    c_obj = conns.get(tpath)
+                    if c_obj is None:
                         try:
-                            conn.rollback()
+                            c_obj = sqlite3.connect(tpath, timeout=30.0)
+                            c_obj.execute("PRAGMA journal_mode=WAL")
+                            c_obj.execute("PRAGMA busy_timeout=30000")
+                            c_obj.execute("PRAGMA synchronous=NORMAL")
+                            conns[tpath] = c_obj
                         except Exception:
-                            pass
+                            c_obj = None
+                    if c_obj is not None:
                         try:
-                            conn.close()
+                            cur = c_obj.cursor()
+                            cur.execute("BEGIN TRANSACTION")
+                            for sql, params in stmts:
+                                cur.execute(sql, params)
+                            c_obj.commit()
                         except Exception:
-                            pass
-                        conn = None
+                            try:
+                                c_obj.rollback()
+                            except Exception:
+                                pass
+                            try:
+                                c_obj.close()
+                            except Exception:
+                                pass
+                            conns.pop(tpath, None)
             except queue.Empty:
                 pass
-        if conn:
+        for c_obj in list(conns.values()):
             try:
-                conn.close()
+                c_obj.close()
             except Exception:
                 pass
 
-    def async_db_execute(self, sql: str, params: tuple):
+    def async_db_execute(self, sql: str, params: tuple, db_path: str = None):
         try:
-            self.db_queue.put_nowait((sql, params))
+            self.db_queue.put_nowait((sql, params, db_path))
         except Exception:
             pass
 
@@ -4300,14 +4536,14 @@ class FaceTrackerEngine:
                 entry['cameras_visited'].add(camera_id)
             entry['last_seen_epoch'] = time.time()
 
-    def _make_emp_bucket(self, rows: list, idx_list: list, photo_idxs: list) -> dict:
+    def _make_emp_bucket(self, rows: list, idx_list: list, photo_idxs: list, use_gpu: bool = True) -> dict:
         """Build an immutable normalized vector bucket (CPU float32 + optional GPU tensor)."""
         if not rows or not idx_list:
             return {'mat_cpu': None, 'mat_gpu': None, 'index': [], 'photo_idxs': np.zeros((0,), dtype=np.int32)}
         mat_cpu = np.ascontiguousarray(np.array(rows, dtype=np.float32), dtype=np.float32)
         p_arr = np.asarray(photo_idxs, dtype=np.int32)
         mat_gpu = None
-        if getattr(self, 'torch_mod', None) is not None and getattr(self, 'torch_device', None) is not None:
+        if use_gpu and getattr(self, 'torch_mod', None) is not None and getattr(self, 'torch_device', None) is not None:
             try:
                 mat_gpu = self.torch_mod.from_numpy(mat_cpu).to(self.torch_device)
             except Exception as _tg_err:
@@ -4316,19 +4552,23 @@ class FaceTrackerEngine:
         return {'mat_cpu': mat_cpu, 'mat_gpu': mat_gpu, 'index': list(idx_list), 'photo_idxs': p_arr}
 
     def rebuild_gallery_index(self):
-        """Build lock-free immutable CoW org vector buckets and publish via atomic dict reference swap."""
+        """Build lock-free immutable CoW org and (db, org) vector buckets and publish atomically."""
         with self.matrix_lock:
             expected_dim = 512 if getattr(self, 'arcface_sess', None) is not None else 128
             bucket_items = {}
+            db_org_items = {}
             all_rows = []
             all_idx = []
             all_pidx = []
             all_orgs = []
+            db_keys_by_org = {}
+
             for vis in self.unique_cache:
                 if EMPLOYEE_ONLY_MODE and not vis.get('is_enrolled'):
                     continue
                 v_org = vis.get('org_id') or 'bellwether'
                 ckey = self._canon_org(v_org)
+                dkey = _extract_face_db_key(vis.get('db_key') or 'default') or 'default'
                 embs = vis.get('embeddings') or ([vis['embedding']] if vis.get('embedding') is not None else [])
                 p_idxs = vis.get('embedding_photo_idxs')
                 for j, e in enumerate(embs):
@@ -4347,24 +4587,80 @@ class FaceTrackerEngine:
                         b_r.append(unit_e)
                         b_i.append(vis)
                         b_p.append(p_idx)
+
+                        if (dkey, ckey) not in db_org_items:
+                            db_org_items[(dkey, ckey)] = ([], [], [])
+                        dr, di, dp = db_org_items[(dkey, ckey)]
+                        dr.append(unit_e)
+                        di.append(vis)
+                        dp.append(p_idx)
+                        db_keys_by_org.setdefault(ckey, set()).add(dkey)
+
+                        if (dkey, 'all') not in db_org_items:
+                            db_org_items[(dkey, 'all')] = ([], [], [])
+                        dar, dai, dap = db_org_items[(dkey, 'all')]
+                        dar.append(unit_e)
+                        dai.append(vis)
+                        dap.append(p_idx)
+
                         all_rows.append(unit_e)
                         all_idx.append(vis)
                         all_pidx.append(p_idx)
                         all_orgs.append(v_org)
 
-            new_index_by_org = {'all': self._make_emp_bucket(all_rows, all_idx, all_pidx)}
+            # Build per-(db_key, org) GPU buckets once per DB slice so GPU VRAM is never duplicated
+            new_index_by_db_org = {}
+            for (dkey, okey), (dr, di, dp) in db_org_items.items():
+                is_all_slice = (okey == 'all')
+                new_index_by_db_org[(dkey, okey)] = self._make_emp_bucket(dr, di, dp, use_gpu=(not is_all_slice))
+
+            has_multi_dbs = len({dk for (dk, ok) in db_org_items.keys() if ok != 'all'}) > 1
+            new_index_by_org = {
+                'all': self._make_emp_bucket(all_rows, all_idx, all_pidx, use_gpu=(not has_multi_dbs))
+            }
             new_org_cache = {}
             for ckey, (b_r, b_i, b_p) in bucket_items.items():
-                bkt = self._make_emp_bucket(b_r, b_i, b_p)
+                org_dbs = db_keys_by_org.get(ckey, set())
+                if len(org_dbs) == 1:
+                    sole_dk = next(iter(org_dbs))
+                    bkt = new_index_by_db_org[(sole_dk, ckey)]
+                else:
+                    # Org spans multiple DBs: individual DB buckets hold GPU tensors; merged org stays CPU
+                    bkt = self._make_emp_bucket(b_r, b_i, b_p, use_gpu=False)
                 new_index_by_org[ckey] = bkt
                 new_org_cache[ckey] = (bkt['mat_cpu'], bkt['index'])
 
             # Atomic reference swap: reader workers never block on matrix rebuilds
+            self.emp_index_by_db_org = new_index_by_db_org
             self.emp_index_by_org = new_index_by_org
             self.gallery_matrix = new_index_by_org['all']['mat_cpu']
             self.gallery_index = new_index_by_org['all']['index']
             self.gallery_orgs = np.array(all_orgs, dtype=object) if all_orgs else np.array([], dtype=object)
             self.org_gallery_cache = new_org_cache
+
+    def _get_buckets_for_query(self, org_id: str = None, face_dbs=None) -> list:
+        """Return ordered non-empty CoW buckets scoped by org_id and optional camera face_dbs list."""
+        ckey = self._canon_org(org_id) if (org_id and org_id != 'all') else 'all'
+        req_dbs = _parse_face_dbs(face_dbs)
+        db_map = self.emp_index_by_db_org
+        if req_dbs:
+            buckets = []
+            for dk in req_dbs:
+                bkt = db_map.get((dk, ckey))
+                if bkt is not None and bkt.get('mat_cpu') is not None and len(bkt.get('index', [])) > 0:
+                    buckets.append(bkt)
+            return buckets
+        # No explicit DB filter: include all non-empty DB buckets for this org cleanly
+        buckets = []
+        for (dk, ok), bkt in db_map.items():
+            if ok == ckey and bkt is not None and bkt.get('mat_cpu') is not None and len(bkt.get('index', [])) > 0:
+                buckets.append(bkt)
+        if buckets:
+            return buckets
+        bkt = self._get_org_bucket(org_id)
+        if bkt is not None and bkt.get('mat_cpu') is not None and len(bkt.get('index', [])) > 0:
+            return [bkt]
+        return []
 
     def _get_org_gallery_slice(self, org_id: str = None):
         """Return immutable (matrix, index_list) scoped to org_id from lock-free snapshot."""
@@ -4674,7 +4970,34 @@ class FaceTrackerEngine:
             return_photo_idx=False
         )
 
-    def search_gallery(self, emb: np.ndarray, threshold: float = 0.55, recent_threshold: float = 0.50, recent_seconds: float = 900.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, org_id: str = None, precomputed_sims: np.ndarray = None, use_hot_cache: bool = True):
+    @staticmethod
+    def _merge_bucket_topk(buckets: list, per_bucket_topk: list, top_k: int = 40):
+        """Merge Top-K results across multiple branch DB buckets into a global Top-K tuple."""
+        merged = []
+        for bkt, tk in zip(buckets, per_bucket_topk):
+            if tk is None:
+                continue
+            t_vals, t_idxs = tk
+            b_index = bkt['index']
+            b_pidxs = bkt.get('photo_idxs')
+            n_idx = len(b_index)
+            n_pi = len(b_pidxs) if b_pidxs is not None else 0
+            for pos in range(len(t_vals)):
+                ri = int(t_idxs[pos])
+                if 0 <= ri < n_idx:
+                    pidx = int(b_pidxs[ri]) if ri < n_pi else 0
+                    merged.append((float(t_vals[pos]), b_index[ri], pidx))
+        if not merged:
+            return None
+        merged.sort(key=lambda x: x[0], reverse=True)
+        merged = merged[:max(1, int(top_k))]
+        vals_arr = np.asarray([m[0] for m in merged], dtype=np.float32)
+        idxs_arr = np.arange(len(merged), dtype=np.int32)
+        vis_list = [m[1] for m in merged]
+        pidx_arr = np.asarray([m[2] for m in merged], dtype=np.int32)
+        return vals_arr, idxs_arr, vis_list, pidx_arr
+
+    def search_gallery(self, emb: np.ndarray, threshold: float = 0.55, recent_threshold: float = 0.50, recent_seconds: float = 900.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, org_id: str = None, precomputed_sims: np.ndarray = None, use_hot_cache: bool = True, face_dbs=None):
         ef = np.asarray(emb, dtype=np.float32).flatten()
         norm = float(np.linalg.norm(ef))
         if norm < 1e-6:
@@ -4705,15 +5028,29 @@ class FaceTrackerEngine:
                     if self._is_hot_confident_match(hot_vis, hot_sim, threshold=threshold):
                         return hot_vis, hot_sim
 
-        bucket = self._get_org_bucket(org_id)
-        if not bucket or bucket.get('mat_cpu') is None or len(bucket.get('index', [])) == 0:
+        buckets = self._get_buckets_for_query(org_id, face_dbs=face_dbs)
+        if not buckets:
             return None, 0.0
-        topk_out = self._compute_topk_for_bucket(bucket, [query], top_k=40)[0]
-        if topk_out is None:
+        if len(buckets) == 1:
+            bkt = buckets[0]
+            topk_out = self._compute_topk_for_bucket(bkt, [query], top_k=40)[0]
+            if topk_out is None:
+                return None, 0.0
+            top_vals, top_idxs = topk_out
+            return self._match_from_topk(
+                top_vals, top_idxs, bkt['index'], photo_idxs=bkt.get('photo_idxs'),
+                threshold=threshold, recent_threshold=recent_threshold,
+                recent_seconds=recent_seconds, query_gender=query_gender,
+                gender_conf=gender_conf, is_exit=is_exit, org_id=org_id,
+                return_photo_idx=False
+            )
+        per_b_tk = [self._compute_topk_for_bucket(bkt, [query], top_k=40)[0] for bkt in buckets]
+        merged_tk = self._merge_bucket_topk(buckets, per_b_tk, top_k=40)
+        if merged_tk is None:
             return None, 0.0
-        top_vals, top_idxs = topk_out
+        m_vals, m_idxs, m_vis, m_pidxs = merged_tk
         return self._match_from_topk(
-            top_vals, top_idxs, bucket['index'], photo_idxs=bucket.get('photo_idxs'),
+            m_vals, m_idxs, m_vis, photo_idxs=m_pidxs,
             threshold=threshold, recent_threshold=recent_threshold,
             recent_seconds=recent_seconds, query_gender=query_gender,
             gender_conf=gender_conf, is_exit=is_exit, org_id=org_id,
@@ -4730,7 +5067,7 @@ class FaceTrackerEngine:
         use_hot_cache: bool = True,
         return_photo_idx: bool = False,
     ):
-        """Lock-free batched search across full org employee buckets (GPU matmul+topk or NumPy BLAS)."""
+        """Lock-free batched search across scoped branch DB + org buckets (GPU matmul+topk or NumPy BLAS)."""
         n = len(embs)
         matches = [(None, 0.0, 0) if return_photo_idx else (None, 0.0)] * n
         full_sims_out = [None] * n
@@ -4741,14 +5078,16 @@ class FaceTrackerEngine:
         for i, emb in enumerate(embs):
             if emb is None:
                 continue
-            org_i = meta_list[i][3]
-            gkey = self._canon_org(org_i) if (org_i and org_i != 'all') else 'all'
+            m_tuple = meta_list[i]
+            org_i = m_tuple[3]
+            dbs_i = tuple(_parse_face_dbs(m_tuple[4])) if len(m_tuple) > 4 else ()
+            gkey = (self._canon_org(org_i) if (org_i and org_i != 'all') else 'all', dbs_i)
             if gkey not in org_groups:
-                org_groups[gkey] = (org_i, [])
-            org_groups[gkey][1].append(i)
+                org_groups[gkey] = (org_i, dbs_i, [])
+            org_groups[gkey][2].append(i)
 
         use_hot = bool(use_hot_cache and (not EMPLOYEE_ONLY_MODE))
-        for gkey, (org_val, idxs) in org_groups.items():
+        for gkey, (org_val, dbs_val, idxs) in org_groups.items():
             cold_idxs = []
             if use_hot:
                 with self.matrix_lock:
@@ -4757,7 +5096,7 @@ class FaceTrackerEngine:
                         hot_sims_list = self._compute_sims_for_matrix(hot_mat, [embs[i] for i in idxs])
                         for pos, i in enumerate(idxs):
                             h_sims = hot_sims_list[pos]
-                            ig, gc, is_ex, org_i = meta_list[i]
+                            ig, gc, is_ex, org_i = meta_list[i][:4]
                             if h_sims is not None:
                                 hot_vis, hot_sim = self._match_from_sims(
                                     h_sims, hot_idx,
@@ -4775,19 +5114,40 @@ class FaceTrackerEngine:
                 cold_idxs = list(idxs)
 
             if cold_idxs:
-                bucket = self._get_org_bucket(org_val)
-                if bucket and bucket.get('mat_cpu') is not None and len(bucket.get('index', [])) > 0:
-                    topk_list = self._compute_topk_for_bucket(bucket, [embs[i] for i in cold_idxs], top_k=40)
-                    idx_l = bucket['index']
-                    p_idxs = bucket.get('photo_idxs')
+                buckets = self._get_buckets_for_query(org_val, face_dbs=dbs_val)
+                if len(buckets) == 1:
+                    bkt = buckets[0]
+                    topk_list = self._compute_topk_for_bucket(bkt, [embs[i] for i in cold_idxs], top_k=40)
+                    idx_l = bkt['index']
+                    p_idxs = bkt.get('photo_idxs')
                     for pos, i in enumerate(cold_idxs):
                         tk = topk_list[pos]
                         if tk is None:
                             continue
                         top_vals, top_idxs = tk
-                        ig, gc, is_ex, org_i = meta_list[i]
+                        ig, gc, is_ex, org_i = meta_list[i][:4]
                         matches[i] = self._match_from_topk(
                             top_vals, top_idxs, idx_l, photo_idxs=p_idxs,
+                            threshold=threshold, recent_threshold=recent_threshold,
+                            recent_seconds=recent_seconds, query_gender=ig,
+                            gender_conf=gc, is_exit=is_ex, org_id=org_i,
+                            return_photo_idx=return_photo_idx
+                        )
+                elif len(buckets) > 1:
+                    cold_embs = [embs[i] for i in cold_idxs]
+                    per_bucket_results = [
+                        self._compute_topk_for_bucket(bkt, cold_embs, top_k=40)
+                        for bkt in buckets
+                    ]
+                    for pos, i in enumerate(cold_idxs):
+                        per_b_tk = [b_res[pos] for b_res in per_bucket_results]
+                        merged_tk = self._merge_bucket_topk(buckets, per_b_tk, top_k=40)
+                        if merged_tk is None:
+                            continue
+                        m_vals, m_idxs, m_vis, m_pidxs = merged_tk
+                        ig, gc, is_ex, org_i = meta_list[i][:4]
+                        matches[i] = self._match_from_topk(
+                            m_vals, m_idxs, m_vis, photo_idxs=m_pidxs,
                             threshold=threshold, recent_threshold=recent_threshold,
                             recent_seconds=recent_seconds, query_gender=ig,
                             gender_conf=gc, is_exit=is_ex, org_id=org_i,
@@ -4853,21 +5213,24 @@ class FaceTrackerEngine:
                             max_num = num
                     except (ValueError, IndexError):
                         pass
-            try:
-                conn = sqlite3.connect(DB_PATH, timeout=5.0)
-                cur = conn.cursor()
-                cur.execute("SELECT id FROM unique_visitors WHERE id LIKE 'EMP%'")
-                for (r_id,) in cur.fetchall():
-                    try:
-                        clean = str(r_id).replace('EMP-', '').replace('EMP', '')
-                        n = int(clean)
-                        if n > max_num:
-                            max_num = n
-                    except Exception:
-                        pass
-                conn.close()
-            except Exception:
-                pass
+            for sp in self._get_face_db_specs():
+                if not os.path.exists(sp['path']):
+                    continue
+                try:
+                    conn = sqlite3.connect(sp['path'], timeout=5.0)
+                    cur = conn.cursor()
+                    cur.execute("SELECT id FROM unique_visitors WHERE id LIKE 'EMP%'")
+                    for (r_id,) in cur.fetchall():
+                        try:
+                            clean = str(r_id).replace('EMP-', '').replace('EMP', '')
+                            n = int(clean)
+                            if n > max_num:
+                                max_num = n
+                        except Exception:
+                            pass
+                    conn.close()
+                except Exception:
+                    pass
             next_num = max_num + 1
             return f"EMP-{next_num:03d}"
 
@@ -4914,7 +5277,7 @@ class FaceTrackerEngine:
                 UPDATE unique_visitors 
                 SET last_seen = ?, last_camera = ?, total_sightings = total_sightings + 1
                 WHERE id = ?
-            """, (timestamp_iso, camera_id, employee_id))
+            """, (timestamp_iso, camera_id, employee_id), db_path=self._get_visitor_db_path(employee_id))
         except Exception:
             pass
 
@@ -5292,20 +5655,17 @@ class FaceTrackerEngine:
         shift_end = vis_meta.get('shift_end')
         early_threshold_mins = vis_meta.get('early_threshold_mins')
         if (not shift_start) or (emp_org is None):
-            try:
-                conn_s = sqlite3.connect(DB_PATH, timeout=5.0)
-                cur_s = conn_s.cursor()
-                cur_s.execute("SELECT org_id, shift_name, shift_start, shift_end, early_threshold_mins FROM unique_visitors WHERE id = ?", (employee_id,))
-                s_row = cur_s.fetchone()
-                conn_s.close()
-                if s_row:
-                    emp_org = emp_org or s_row[0]
-                    shift_name = s_row[1] or 'General Shift'
-                    shift_start = s_row[2] or '09:00'
-                    shift_end = s_row[3] or '18:00'
-                    early_threshold_mins = int(s_row[4] or 30)
-            except Exception:
-                pass
+            s_row = self._query_unique_visitor_row(
+                "SELECT org_id, shift_name, shift_start, shift_end, early_threshold_mins FROM unique_visitors WHERE id = ?",
+                (employee_id,),
+                visitor_id=employee_id,
+            )
+            if s_row:
+                emp_org = emp_org or s_row[0]
+                shift_name = s_row[1] or 'General Shift'
+                shift_start = s_row[2] or '09:00'
+                shift_end = s_row[3] or '18:00'
+                early_threshold_mins = int(s_row[4] or 30)
         if emp_org is None:
             emp_org = self.get_active_org()
         is_shiftless = self.is_shiftless_org(emp_org)
@@ -6030,16 +6390,17 @@ class FaceTrackerEngine:
         cur = conn.cursor()
         cur.execute("""
             SELECT da.id, da.employee_id, da.date, da.check_in_time, da.check_out_time,
-                   da.check_out_camera, da.check_out_camera_name, COALESCE(u.org_id, 'medanta')
+                   da.check_out_camera, da.check_out_camera_name, COALESCE(da.org_id, '')
             FROM daily_attendance da
-            JOIN unique_visitors u ON da.employee_id = u.id
             WHERE da.date < ?
               AND (da.status = 'in_hospital' OR da.is_checkout_verified = 0 OR da.is_checkout_verified IS NULL)
         """, (today_str,))
         rows = cur.fetchall()
 
         closed_rows = []
-        for da_id, emp_id, row_date, cin_t, cout_t, cout_cam, cout_cam_name, emp_org in rows:
+        for da_id, emp_id, row_date, cin_t, cout_t, cout_cam, cout_cam_name, da_org in rows:
+            v_mem = self.unique_cache_by_id.get(emp_id)
+            emp_org = (v_mem.get('org_id') if v_mem else None) or da_org or 'medanta'
             if not self.is_shiftless_org(emp_org):
                 continue
             final_cout = cout_t
@@ -6091,18 +6452,29 @@ class FaceTrackerEngine:
         conn = sqlite3.connect(DB_PATH, timeout=15.0)
         cur = conn.cursor()
         cur.execute("""
-            SELECT u.id, u.name, u.org_id, 
-                   COALESCE(u.shift_name, 'General Shift'), 
-                   COALESCE(u.shift_start, '09:00'), 
-                   COALESCE(u.shift_end, '18:00'),
-                   da.check_in_time, da.id
-            FROM unique_visitors u
-            JOIN daily_attendance da ON da.employee_id = u.id AND da.date = ?
-            WHERE u.is_enrolled = 1
+            SELECT da.employee_id, da.check_in_time, da.id, COALESCE(da.org_id, '')
+            FROM daily_attendance da
+            WHERE da.date = ?
               AND (da.status = 'in_hospital' OR (da.check_in_time IS NOT NULL AND (da.is_checkout_verified = 0 OR da.is_checkout_verified IS NULL)))
         """, (today_str,))
-        rows = cur.fetchall()
+        da_rows = cur.fetchall()
         conn.close()
+
+        rows = []
+        for emp_id, cin_time, da_id, da_org in da_rows:
+            v_mem = self.unique_cache_by_id.get(emp_id)
+            if not v_mem or not v_mem.get('is_enrolled'):
+                continue
+            rows.append((
+                emp_id,
+                v_mem.get('name') or emp_id,
+                v_mem.get('org_id') or da_org or 'medanta',
+                v_mem.get('shift_name') or 'General Shift',
+                v_mem.get('shift_start') or '09:00',
+                v_mem.get('shift_end') or '18:00',
+                cin_time,
+                da_id,
+            ))
 
         checked_out_list = []
         for emp_id, emp_name, emp_org, s_name, s_start, s_end, cin_time, da_id in rows:
@@ -6187,18 +6559,24 @@ class FaceTrackerEngine:
         if not target_ids:
             conn = sqlite3.connect(DB_PATH, timeout=15.0)
             cur = conn.cursor()
-            shift_filter_sql = f"AND u.shift_name = '{shift_name}'" if shift_name and shift_name != 'All Shifts' else ""
-            cur.execute(f"""
-                SELECT u.id
-                FROM unique_visitors u
-                LEFT JOIN daily_attendance da ON da.employee_id = u.id AND da.date = ?
-                WHERE u.is_enrolled = 1
-                  AND (u.org_id = ? OR (? = 'bellwether' AND u.org_id IN ('bellwether', 'default')))
-                  AND (da.status = 'in_hospital' OR (da.check_in_time IS NOT NULL AND (da.is_checkout_verified = 0 OR da.is_checkout_verified IS NULL)))
-                  {shift_filter_sql}
-            """, (date_str, org_id, org_id))
-            target_ids = [r[0] for r in cur.fetchall()]
+            cur.execute("""
+                SELECT employee_id, status, check_in_time, is_checkout_verified
+                FROM daily_attendance WHERE date = ?
+            """, (date_str,))
+            att_map = {r[0]: (r[1], r[2], r[3]) for r in cur.fetchall()}
             conn.close()
+            with self.matrix_lock:
+                members = list(self.unique_cache)
+            for v in members:
+                if not v.get('is_enrolled'):
+                    continue
+                if org_id and not self.is_org_match(org_id, v.get('org_id')):
+                    continue
+                if shift_name and shift_name != 'All Shifts' and (v.get('shift_name') or 'General Shift') != shift_name:
+                    continue
+                att_i = att_map.get(v['id'])
+                if att_i and (att_i[0] == 'in_hospital' or (att_i[1] is not None and not att_i[2])):
+                    target_ids.append(v['id'])
 
         updated = []
         for emp_id in target_ids:
@@ -6761,7 +7139,7 @@ class FaceTrackerEngine:
         # Auto-seeder permanently disabled
         return
 
-    def enroll_employee(self, name: str, employee_id: str = None, department: str = 'Staff', designation: str = 'Staff Member', photo_b64: str = None, photos_b64: list = None, existing_id: str = None, org_id: str = None, shift_name: str = 'General Shift', shift_start: str = '09:00', shift_end: str = '18:00', early_threshold_mins: int = 30, is_ignored: bool = False):
+    def enroll_employee(self, name: str, employee_id: str = None, department: str = 'Staff', designation: str = 'Staff Member', photo_b64: str = None, photos_b64: list = None, existing_id: str = None, org_id: str = None, shift_name: str = 'General Shift', shift_start: str = '09:00', shift_end: str = '18:00', early_threshold_mins: int = 30, is_ignored: bool = False, db_key: str = None):
         if not org_id:
             org_id = self.get_active_org()
         shift_name = shift_name or 'General Shift'
@@ -6854,6 +7232,9 @@ class FaceTrackerEngine:
                     conn.close()
                 except Exception as e:
                     print(f"[MERGE_ENROLL_ERROR] {e}")
+                old_dbp = self._get_visitor_db_path(old_id)
+                if old_dbp != str(Path(DB_PATH).resolve()):
+                    self._safe_db_write([('DELETE FROM unique_visitors WHERE id = ?', (old_id,))], db_path=old_dbp)
 
                 if old_id in self.unique_cache_by_id:
                     old_prof = self.unique_cache_by_id.pop(old_id, {})
@@ -6862,6 +7243,12 @@ class FaceTrackerEngine:
                         crops_json = json.dumps(crops)
                         primary_photo = old_prof.get('photo_b64') or (crops[0] if crops else '')
                 self.unique_cache = [v for v in self.unique_cache if v.get('id') != old_id]
+
+            existing_vis = self.unique_cache_by_id.get(target_id)
+            target_db_key = _extract_face_db_key(db_key) if db_key else (existing_vis.get('db_key') if existing_vis else 'default')
+            if not target_db_key:
+                target_db_key = 'default'
+            target_db_path = self._get_face_db_path_for_key(target_db_key)
 
             # Update or create profile in memory (ALWAYS is_enrolled = 1!)
             if target_id in self.unique_cache_by_id:
@@ -6872,6 +7259,8 @@ class FaceTrackerEngine:
                 prof['department'] = department
                 prof['designation'] = designation
                 prof['org_id'] = org_id
+                prof['db_key'] = target_db_key
+                prof['db_path'] = target_db_path
                 prof['shift_name'] = shift_name
                 prof['shift_start'] = shift_start
                 prof['shift_end'] = shift_end
@@ -6892,6 +7281,8 @@ class FaceTrackerEngine:
                     'department': department,
                     'designation': designation,
                     'org_id': org_id,
+                    'db_key': target_db_key,
+                    'db_path': target_db_path,
                     'shift_name': shift_name,
                     'shift_start': shift_start,
                     'shift_end': shift_end,
@@ -6920,6 +7311,16 @@ class FaceTrackerEngine:
 
         self._evict_employee_photo_cache(target_id)
 
+        # Ensure schema exists if writing to a branch *_face.db
+        if target_db_path != str(Path(DB_PATH).resolve()):
+            try:
+                _conn_sch = sqlite3.connect(target_db_path, timeout=10.0)
+                _ensure_unique_visitors_schema(_conn_sch)
+                _conn_sch.commit()
+                _conn_sch.close()
+            except Exception:
+                pass
+
         # Database persistence: ALWAYS set is_enrolled = 1 and persist binary embeddings_blob
         self._safe_db_write([
             ("""
@@ -6945,7 +7346,7 @@ class FaceTrackerEngine:
                     early_threshold_mins = excluded.early_threshold_mins,
                     is_ignored = excluded.is_ignored
             """, (target_id, target_id, target_name, department, designation, emb_json, sqlite3.Binary(emb_blob_bytes), primary_photo, crops_json, now_iso, org_id, shift_name, shift_start, shift_end, early_threshold_mins, 1 if is_ignored else 0))
-        ])
+        ], db_path=target_db_path)
 
         clean_prof = {k: v for k, v in prof.items() if k not in ('embedding', 'embeddings', 'embedding_photo_idxs')}
         clean_prof['photo_b64'] = primary_photo
@@ -7037,17 +7438,19 @@ class FaceTrackerEngine:
             return [c for c in CAMERA_SOURCES.values() if c.get('org_id') in ('bellwether', 'default')]
         return [c for c in CAMERA_SOURCES.values() if c.get('org_id') == org_id]
 
-    def add_camera(self, name: str, location: str, rtsp: str, role: str = None, org_id: str = None):
+    def add_camera(self, name: str, location: str, rtsp: str, role: str = None, org_id: str = None, face_dbs: list = None):
         cam_id = f"cam_{uuid.uuid4().hex[:6]}"
         now_ts = get_ist_iso()
         if not role:
             role = 'exit' if ('exit' in name.lower() or 'exit' in location.lower()) else 'entry'
         if not org_id:
             org_id = self.get_active_org()
+        fdbs = _parse_face_dbs(face_dbs)
+        fdbs_json = json.dumps(fdbs)
         conn = sqlite3.connect(DB_PATH, timeout=20.0)
         cur = conn.cursor()
-        cur.execute('INSERT INTO cameras (id, name, location, rtsp, created_at, role, org_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                    (cam_id, name, location, rtsp, now_ts, role, org_id))
+        cur.execute('INSERT INTO cameras (id, name, location, rtsp, created_at, role, org_id, face_dbs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (cam_id, name, location, rtsp, now_ts, role, org_id, fdbs_json))
         conn.commit()
         conn.close()
         cam_obj = {
@@ -7056,12 +7459,13 @@ class FaceTrackerEngine:
             'location': location,
             'rtsp': rtsp,
             'role': role,
-            'org_id': org_id
+            'org_id': org_id,
+            'face_dbs': fdbs
         }
         CAMERA_SOURCES[cam_id] = cam_obj
         # Start new stream pipeline immediately
         try:
-            self.pipelines[cam_id] = CameraStreamPipeline(cam_id, name, location, rtsp, self, role=role, org_id=org_id)
+            self.pipelines[cam_id] = CameraStreamPipeline(cam_id, name, location, rtsp, self, role=role, org_id=org_id, face_dbs=fdbs)
         except Exception as e:
             print(f"Error starting pipeline for {cam_id}:", e)
         # Dynamically register with MediaMTX WebRTC engine
@@ -7107,7 +7511,7 @@ class FaceTrackerEngine:
 
         return True, "Camera removed successfully"
 
-    def edit_camera(self, camera_id: str, name: str, location: str, rtsp: str, role: str = None, org_id: str = None):
+    def edit_camera(self, camera_id: str, name: str, location: str, rtsp: str, role: str = None, org_id: str = None, face_dbs=None):
         if camera_id not in CAMERA_SOURCES:
             return False, f"Camera {camera_id} not found"
 
@@ -7117,15 +7521,17 @@ class FaceTrackerEngine:
         new_rtsp = rtsp.strip() if rtsp else cam['rtsp']
         new_role = role.strip() if role else cam.get('role', 'entry')
         new_org = org_id.strip() if org_id else cam.get('org_id', 'bellwether')
+        new_fdbs = _parse_face_dbs(face_dbs) if face_dbs is not None else _parse_face_dbs(cam.get('face_dbs'))
+        new_fdbs_json = json.dumps(new_fdbs)
 
         # Update SQLite DB
         conn = sqlite3.connect(DB_PATH, timeout=20.0)
         cur = conn.cursor()
         cur.execute('''
             UPDATE cameras 
-            SET name = ?, location = ?, rtsp = ?, role = ?, org_id = ?
+            SET name = ?, location = ?, rtsp = ?, role = ?, org_id = ?, face_dbs = ?
             WHERE id = ?
-        ''', (new_name, new_location, new_rtsp, new_role, new_org, camera_id))
+        ''', (new_name, new_location, new_rtsp, new_role, new_org, new_fdbs_json, camera_id))
         conn.commit()
         conn.close()
 
@@ -7135,20 +7541,21 @@ class FaceTrackerEngine:
         cam['rtsp'] = new_rtsp
         cam['role'] = new_role
         cam['org_id'] = new_org
+        cam['face_dbs'] = new_fdbs
 
         # If pipeline exists, stop old and restart with new RTSP URL
         if camera_id in self.pipelines:
             self.pipelines[camera_id].stop()
             try:
                 self.pipelines[camera_id] = CameraStreamPipeline(
-                    camera_id, new_name, new_location, new_rtsp, self, role=new_role, org_id=new_org
+                    camera_id, new_name, new_location, new_rtsp, self, role=new_role, org_id=new_org, face_dbs=new_fdbs
                 )
             except Exception as e:
                 print(f"Error restarting pipeline for {camera_id}:", e)
         else:
             try:
                 self.pipelines[camera_id] = CameraStreamPipeline(
-                    camera_id, new_name, new_location, new_rtsp, self, role=new_role, org_id=new_org
+                    camera_id, new_name, new_location, new_rtsp, self, role=new_role, org_id=new_org, face_dbs=new_fdbs
                 )
             except Exception as e:
                 print(f"Error starting pipeline for {camera_id}:", e)
@@ -7193,9 +7600,12 @@ class FaceTrackerEngine:
                 print(f"[GET_VISITOR_JOURNEY DB READ ERROR]: {e}")
                 rows = []
 
-        cur.execute('SELECT id, gender, age, first_seen, last_seen, last_camera, previous_camera, is_blacklisted, photo_b64, crops_json FROM unique_visitors WHERE id = ?', (visitor_id,))
-        vis_row = cur.fetchone()
         conn.close()
+        vis_row = self._query_unique_visitor_row(
+            'SELECT id, gender, age, first_seen, last_seen, last_camera, previous_camera, is_blacklisted, photo_b64, crops_json FROM unique_visitors WHERE id = ?',
+            (visitor_id,),
+            visitor_id=visitor_id,
+        )
 
         if not vis_row:
             return None
@@ -7586,15 +7996,14 @@ class FaceTrackerEngine:
                 if embeddings_list:
                     emb = embeddings_list[0]
 
-            # If not in RAM, read once from DB
+            # If not in RAM, read once from owning DB
             if emb is None:
                 try:
-                    conn = sqlite3.connect(DB_PATH, timeout=10.0)
-                    conn.execute("PRAGMA busy_timeout=10000")
-                    cur = conn.cursor()
-                    cur.execute('SELECT embedding_json, photo_b64, crops_json FROM unique_visitors WHERE id = ?', (visitor_id,))
-                    row = cur.fetchone()
-                    conn.close()
+                    row = self._query_unique_visitor_row(
+                        'SELECT embedding_json, photo_b64, crops_json FROM unique_visitors WHERE id = ?',
+                        (visitor_id,),
+                        visitor_id=visitor_id,
+                    )
                     if row:
                         if row[0]:
                             emb = np.array(json.loads(row[0]), dtype=np.float32)
@@ -7653,15 +8062,18 @@ class FaceTrackerEngine:
             # 3. PERSIST SAFELY TO SQLITE (non-blocking, retry safe)
             emb_json = json.dumps(emb.tolist()) if emb is not None else None
             crops_json = json.dumps(crops) if crops else (json.dumps([photo_b64]) if photo_b64 else '[]')
+            owner_db = self._get_visitor_db_path(visitor_id)
             stmts = [
                 ('''INSERT INTO blacklist_watchlist (id, name, alias, category, reason, embedding_json, photo_b64, crops_json, enrolled_at, enrolled_by, active)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)''',
                  (bl_id, target_name, visitor_id, 'visitor', target_reason, emb_json, photo_b64, crops_json, now_iso, 'admin')),
-                ('UPDATE unique_visitors SET is_blacklisted = 1, blacklist_reason = ? WHERE id = ?',
-                 (target_reason, visitor_id)),
                 ('UPDATE visitor_sightings SET is_blacklisted = 1 WHERE visitor_id = ?',
                  (visitor_id,))
             ]
+            if owner_db == str(Path(DB_PATH).resolve()):
+                stmts.append(('UPDATE unique_visitors SET is_blacklisted = 1, blacklist_reason = ? WHERE id = ?', (target_reason, visitor_id)))
+            else:
+                self._safe_db_write([('UPDATE unique_visitors SET is_blacklisted = 1, blacklist_reason = ? WHERE id = ?', (target_reason, visitor_id))], db_path=owner_db)
             self._safe_db_write(stmts)
             return True, bl_id
         else:
@@ -7763,7 +8175,11 @@ class FaceTrackerEngine:
              (watchlist_id, watchlist_id, alias or watchlist_id))
         ]
         for tid in target_ids:
-            stmts.append(('UPDATE unique_visitors SET is_blacklisted = 0, blacklist_reason = NULL WHERE id = ?', (tid,)))
+            owner_db = self._get_visitor_db_path(tid)
+            if owner_db == str(Path(DB_PATH).resolve()):
+                stmts.append(('UPDATE unique_visitors SET is_blacklisted = 0, blacklist_reason = NULL WHERE id = ?', (tid,)))
+            else:
+                self._safe_db_write([('UPDATE unique_visitors SET is_blacklisted = 0, blacklist_reason = NULL WHERE id = ?', (tid,))], db_path=owner_db)
             stmts.append(('UPDATE visitor_sightings SET is_blacklisted = 0 WHERE visitor_id = ?', (tid,)))
             stmts.append(('DELETE FROM security_alerts WHERE watchlist_id = ? OR watchlist_id = ? OR person_name = ? OR person_name LIKE ?',
                           (tid, watchlist_id, name or tid, f"%{tid}%")))
@@ -7893,7 +8309,8 @@ class FaceTrackerEngine:
         return len(deleted_ids), len(updated_records)
 
     def remove_visitor_crop(self, visitor_id: str, crop_index: int = None, crop_b64: str = None):
-        conn = sqlite3.connect(DB_PATH, timeout=20.0)
+        owner_db = self._get_visitor_db_path(visitor_id)
+        conn = sqlite3.connect(owner_db, timeout=20.0)
         cur = conn.cursor()
         cur.execute('SELECT crops_json, photo_b64 FROM unique_visitors WHERE id = ?', (visitor_id,))
         row = cur.fetchone()
@@ -8055,17 +8472,21 @@ class FaceTrackerEngine:
             prof['is_enrolled'] = 1
 
             emb_blob = np.stack(valid_embs, axis=0).astype(np.float32).tobytes() if valid_embs else None
+            owner_db = self._get_visitor_db_path(employee_id)
             self._safe_db_write([
                 (
                     "UPDATE unique_visitors SET crops_json = ?, photo_b64 = ?, embedding_json = ?, embeddings_blob = ?, is_enrolled = 1 WHERE id = ?",
                     (json.dumps(crops), new_primary, json.dumps(emb.tolist()) if emb is not None else None, sqlite3.Binary(emb_blob) if emb_blob else None, employee_id)
                 )
-            ])
+            ], db_path=owner_db)
             self._evict_employee_photo_cache(employee_id)
             self.rebuild_gallery_index()
             return True, {'crops': crops, 'photo_b64': new_primary}
 
     def delete_visitor(self, visitor_id: str):
+        owner_db = self._get_visitor_db_path(visitor_id)
+        if owner_db != str(Path(DB_PATH).resolve()) and os.path.exists(owner_db):
+            self._safe_db_write([('DELETE FROM unique_visitors WHERE id = ?', (visitor_id,))], db_path=owner_db)
         conn = sqlite3.connect(DB_PATH, timeout=20.0)
         cur = conn.cursor()
         cur.execute('DELETE FROM unique_visitors WHERE id = ?', (visitor_id,))
@@ -8087,20 +8508,31 @@ class FaceTrackerEngine:
     def delete_all_auto_enrolled(self, org_id: str = None):
         if not org_id:
             org_id = self.get_active_org()
-        conn = sqlite3.connect(DB_PATH, timeout=20.0)
-        cur = conn.cursor()
-        if org_id in ('bellwether', 'default'):
-            cur.execute("SELECT id FROM unique_visitors WHERE is_enrolled = 0 AND (org_id IN ('bellwether', 'default') OR org_id IS NULL OR org_id = '')")
-        else:
-            cur.execute("SELECT id FROM unique_visitors WHERE is_enrolled = 0 AND org_id = ?", (org_id,))
-        auto_ids = [r[0] for r in cur.fetchall()]
+        auto_ids = []
+        for sp in self._get_face_db_specs():
+            if not os.path.exists(sp['path']):
+                continue
+            conn_d = sqlite3.connect(sp['path'], timeout=20.0)
+            cur_d = conn_d.cursor()
+            if org_id in ('bellwether', 'default'):
+                cur_d.execute("SELECT id FROM unique_visitors WHERE is_enrolled = 0 AND (org_id IN ('bellwether', 'default') OR org_id IS NULL OR org_id = '')")
+            else:
+                cur_d.execute("SELECT id FROM unique_visitors WHERE is_enrolled = 0 AND org_id = ?", (org_id,))
+            db_auto_ids = [r[0] for r in cur_d.fetchall()]
+            if db_auto_ids:
+                ph_d = ','.join(['?'] * len(db_auto_ids))
+                cur_d.execute(f'DELETE FROM unique_visitors WHERE id IN ({ph_d})', db_auto_ids)
+                conn_d.commit()
+                auto_ids.extend(db_auto_ids)
+            conn_d.close()
         if auto_ids:
+            conn = sqlite3.connect(DB_PATH, timeout=20.0)
+            cur = conn.cursor()
             placeholders = ','.join(['?'] * len(auto_ids))
-            cur.execute(f'DELETE FROM unique_visitors WHERE id IN ({placeholders})', auto_ids)
             cur.execute(f'DELETE FROM visitor_sightings WHERE visitor_id IN ({placeholders})', auto_ids)
             cur.execute(f'DELETE FROM daily_attendance WHERE employee_id IN ({placeholders})', auto_ids)
-        conn.commit()
-        conn.close()
+            conn.commit()
+            conn.close()
 
         deleted_set = set(auto_ids)
         self.unique_cache = [v for v in self.unique_cache if v.get('id') not in deleted_set]
@@ -8113,11 +8545,8 @@ class FaceTrackerEngine:
         if new_g not in ('male', 'female'):
             return False, "Gender must be 'male' or 'female'"
 
-        conn = sqlite3.connect(DB_PATH, timeout=20.0)
-        cur = conn.cursor()
-        cur.execute('UPDATE unique_visitors SET gender = ?, gender_locked = 1 WHERE id = ?', (new_g, visitor_id))
-        conn.commit()
-        conn.close()
+        owner_db = self._get_visitor_db_path(visitor_id)
+        self._safe_db_write([('UPDATE unique_visitors SET gender = ?, gender_locked = 1 WHERE id = ?', (new_g, visitor_id))], db_path=owner_db)
 
         if visitor_id in self.unique_cache_by_id:
             self.unique_cache_by_id[visitor_id]['gender'] = new_g
@@ -8231,6 +8660,7 @@ class FaceTrackerEngine:
 
         for mid in merge_ids:
             m_vis = self.unique_cache_by_id.get(mid)
+            m_dbp = self._get_visitor_db_path(mid)
             if m_vis:
                 m_crops = m_vis.get('crops')
                 if m_crops is None:
@@ -8244,7 +8674,10 @@ class FaceTrackerEngine:
 
             cur.execute('UPDATE visitor_sightings SET visitor_id = ? WHERE visitor_id = ?', (primary_id, mid))
             cur.execute('UPDATE daily_attendance SET employee_id = ? WHERE employee_id = ?', (primary_id, mid))
-            cur.execute('DELETE FROM unique_visitors WHERE id = ?', (mid,))
+            if m_dbp == str(Path(DB_PATH).resolve()):
+                cur.execute('DELETE FROM unique_visitors WHERE id = ?', (mid,))
+            elif os.path.exists(m_dbp):
+                self._safe_db_write([('DELETE FROM unique_visitors WHERE id = ?', (mid,))], db_path=m_dbp)
             self.unique_cache = [v for v in self.unique_cache if v['id'] != mid]
             if mid in self.unique_cache_by_id:
                 del self.unique_cache_by_id[mid]
@@ -8259,8 +8692,15 @@ class FaceTrackerEngine:
         emb_slice = [e for e in all_embs[:8] if e is not None]
         emb_blob = np.stack(emb_slice, axis=0).astype(np.float32).tobytes() if emb_slice else None
 
-        cur.execute('UPDATE unique_visitors SET crops_json = ?, photo_b64 = ?, embeddings_blob = ?, total_sightings = ? WHERE id = ?',
-                    (json.dumps(filtered_crops), new_primary_photo, sqlite3.Binary(emb_blob) if emb_blob else None, tot_sightings, primary_id))
+        p_dbp = self._get_visitor_db_path(primary_id)
+        if p_dbp == str(Path(DB_PATH).resolve()):
+            cur.execute('UPDATE unique_visitors SET crops_json = ?, photo_b64 = ?, embeddings_blob = ?, total_sightings = ? WHERE id = ?',
+                        (json.dumps(filtered_crops), new_primary_photo, sqlite3.Binary(emb_blob) if emb_blob else None, tot_sightings, primary_id))
+        else:
+            self._safe_db_write([(
+                'UPDATE unique_visitors SET crops_json = ?, photo_b64 = ?, embeddings_blob = ?, total_sightings = ? WHERE id = ?',
+                (json.dumps(filtered_crops), new_primary_photo, sqlite3.Binary(emb_blob) if emb_blob else None, tot_sightings, primary_id)
+            )], db_path=p_dbp)
         conn.commit()
         conn.close()
 
@@ -8285,20 +8725,10 @@ class FaceTrackerEngine:
         return True, {'primary_id': primary_id, 'merged_count': len(merge_ids), 'total_crops': len(filtered_crops)}
 
     def get_department_attendance(self, period='today', org_id=None):
-        """Returns dynamic department-wise attendance statistics from unique_visitors and daily_attendance."""
+        """Returns dynamic department-wise attendance statistics across all branch DBs using RAM cache."""
         p = str(period or 'today').lower().strip()
         if org_id is None:
             org_id = self.get_active_org()
-        if org_id and org_id != 'all':
-            if org_id in ('bellwether', 'default'):
-                org_where = "WHERE (u.org_id IN ('bellwether', 'default'))"
-            elif org_id == 'medanta':
-                org_where = "WHERE (u.org_id = 'medanta' OR u.org_id IS NULL OR u.org_id = '')"
-            else:
-                org_where = f"WHERE (u.org_id = '{org_id}')"
-        else:
-            org_where = ""
-
         if p == 'yesterday':
             date_filter = "d.date = date('now', '+330 minutes', '-1 day')"
         elif p == '7d':
@@ -8312,30 +8742,39 @@ class FaceTrackerEngine:
         try:
             conn = sqlite3.connect(DB_PATH, timeout=20.0)
             cur = conn.cursor()
-            query = f"""
-                SELECT 
-                    COALESCE(NULLIF(TRIM(u.department), ''), 'General Staff') AS dept,
-                    COUNT(DISTINCT u.id) AS total,
-                    COUNT(DISTINCT d.employee_id) AS present,
-                    COUNT(DISTINCT CASE WHEN d.status = 'in_hospital' THEN d.employee_id END) AS in_campus
-                FROM unique_visitors u
-                LEFT JOIN daily_attendance d ON u.id = d.employee_id AND {date_filter}
-                {org_where}
-                GROUP BY dept
-                ORDER BY total DESC, dept ASC
-            """
-            cur.execute(query)
-            rows = cur.fetchall()
+            cur.execute(f"SELECT d.employee_id, d.status FROM daily_attendance d WHERE {date_filter}")
+            present_ids = set()
+            in_campus_ids = set()
+            for eid, st in cur.fetchall():
+                present_ids.add(eid)
+                if st == 'in_hospital':
+                    in_campus_ids.add(eid)
             conn.close()
 
-            for dept, total, present, in_campus in rows:
-                pct = round((present / float(total) * 100), 1) if total > 0 else 0.0
+            with self.matrix_lock:
+                members = list(self.unique_cache)
+            dept_stats = {}
+            for v in members:
+                if org_id and org_id != 'all' and not self.is_org_match(org_id, v.get('org_id')):
+                    continue
+                dept = (v.get('department') or '').strip() or 'General Staff'
+                entry = dept_stats.setdefault(dept, {'total': 0, 'present': 0, 'in_campus': 0})
+                entry['total'] += 1
+                vid = v.get('id')
+                if vid in present_ids:
+                    entry['present'] += 1
+                if vid in in_campus_ids:
+                    entry['in_campus'] += 1
+
+            for dept, st_map in sorted(dept_stats.items(), key=lambda kv: (-kv[1]['total'], kv[0])):
+                total = st_map['total']
+                present = st_map['present']
                 results.append({
                     "department": dept,
                     "total": total,
                     "present": present,
-                    "in_campus": in_campus,
-                    "percentage": pct
+                    "in_campus": st_map['in_campus'],
+                    "percentage": round((present / float(total) * 100), 1) if total > 0 else 0.0,
                 })
         except Exception as e:
             logger.error(f"Error computing department attendance: {e}")
@@ -8398,20 +8837,32 @@ class FaceTrackerEngine:
         target_date_sql_da = target_date_sql.replace("date = ", "da.date = ").replace("date >= ", "da.date >= ")
         org_uv_joined = org_uv.replace("org_id", "uv.org_id")
 
-        # 2. Staff Attendance KPIs for Target Period (strictly scoped to personnel of this org)
+        # 2. Staff Attendance KPIs for Target Period (resolved across all face DBs in RAM)
         cur.execute(f"""
-            SELECT 
-                COUNT(DISTINCT da.employee_id) as total_present,
-                COUNT(DISTINCT CASE WHEN da.status = 'in_hospital' THEN da.employee_id END) as in_hospital,
-                COUNT(DISTINCT CASE WHEN da.is_checkout_verified = 1 OR da.status = 'checked_out' THEN da.employee_id END) as checked_out
+            SELECT da.employee_id, da.status, da.is_checkout_verified, time(da.check_in_time),
+                   da.check_in_time, da.check_out_time, da.duration_minutes, COALESCE(da.org_id, '')
             FROM daily_attendance da
-            JOIN unique_visitors uv ON da.employee_id = uv.id
-            WHERE {target_date_sql_da} AND {org_uv_joined}
+            WHERE {target_date_sql_da}
         """)
-        att_row = cur.fetchone()
-        staff_present_today = att_row[0] if att_row else 0
-        in_hospital_today = att_row[1] if att_row else 0
-        checked_out_today = att_row[2] if att_row else 0
+        org_att_rows = []
+        present_emp_set = set()
+        in_hosp_set = set()
+        chk_out_set = set()
+        for eid, st, is_chk, cin_hm, cin_t, cout_t, dur_m, da_org in cur.fetchall():
+            u_mem = self.unique_cache_by_id.get(eid)
+            emp_org_val = (u_mem.get('org_id') if u_mem else None) or da_org
+            if org_id and org_id != 'all' and not self.is_org_match(org_id, emp_org_val):
+                continue
+            present_emp_set.add(eid)
+            if st == 'in_hospital':
+                in_hosp_set.add(eid)
+            if is_chk == 1 or st == 'checked_out':
+                chk_out_set.add(eid)
+            org_att_rows.append((eid, st, is_chk, cin_hm, cin_t, cout_t, dur_m, u_mem))
+
+        staff_present_today = len(present_emp_set)
+        in_hospital_today = len(in_hosp_set)
+        checked_out_today = len(chk_out_set)
 
         # Enforce mathematical bound against total_personnel
         staff_present_today = min(staff_present_today, total_personnel)
@@ -8429,15 +8880,10 @@ class FaceTrackerEngine:
             late_arrivals = 0
             late_pct = 0.0
         else:
-            cur.execute(f"""
-                SELECT da.employee_id, time(da.check_in_time), 
-                       COALESCE(uv.shift_name, 'General Shift'), 
-                       COALESCE(uv.shift_start, '09:00')
-                FROM daily_attendance da
-                JOIN unique_visitors uv ON da.employee_id = uv.id
-                WHERE {target_date_sql_da} AND {org_uv_joined} AND da.check_in_time IS NOT NULL
-            """)
-            all_cin = cur.fetchall()
+            all_cin = [
+                (eid, cin_hm, (u_mem.get('shift_name') if u_mem else None) or 'General Shift', (u_mem.get('shift_start') if u_mem else None) or '09:00')
+                for eid, _st, _chk, cin_hm, cin_t, _cout, _dur, u_mem in org_att_rows if cin_t is not None
+            ]
 
             shift_groups = {
                 'all': {'count': 0, 'total': len(all_cin), 'start': '09:00', 'display': 'All Shifts', 'label': 'All Shifts'},
@@ -8468,13 +8914,7 @@ class FaceTrackerEngine:
                 v['percent'] = round((cnt / max(1, tot)) * 100, 1) if tot > 0 else 0.0
 
         # 4. Active Time calculation
-        cur.execute(f"""
-            SELECT da.check_in_time, da.check_out_time, da.duration_minutes, da.status 
-            FROM daily_attendance da
-            JOIN unique_visitors uv ON da.employee_id = uv.id
-            WHERE {target_date_sql_da} AND {org_uv_joined}
-        """)
-        today_rows = cur.fetchall()
+        today_rows = [(cin_t, cout_t, dur_m, st) for _eid, st, _chk, _hm, cin_t, cout_t, dur_m, _u in org_att_rows]
 
         now_dt = get_ist_now().replace(tzinfo=None)
         active_mins_list = []
@@ -8492,13 +8932,14 @@ class FaceTrackerEngine:
                         active_mins_list.append(dur_m)
 
         # Historical average across completed shifts (where duration > 60m)
-        cur.execute(f"""
-            SELECT AVG(da.duration_minutes) FROM daily_attendance da
-            JOIN unique_visitors uv ON da.employee_id = uv.id
-            WHERE da.duration_minutes > 60 AND {org_uv_joined}
-        """)
-        avg_hist_row = cur.fetchone()
-        avg_hist_mins = int(avg_hist_row[0]) if (avg_hist_row and avg_hist_row[0]) else 480
+        cur.execute("SELECT da.employee_id, da.duration_minutes, COALESCE(da.org_id, '') FROM daily_attendance da WHERE da.duration_minutes > 60")
+        hist_durs = []
+        for heid, hdur, horg in cur.fetchall():
+            hu = self.unique_cache_by_id.get(heid)
+            ef_org = (hu.get('org_id') if hu else None) or horg
+            if not org_id or org_id == 'all' or self.is_org_match(org_id, ef_org):
+                hist_durs.append(hdur)
+        avg_hist_mins = int(sum(hist_durs) / len(hist_durs)) if hist_durs else 480
 
         if active_mins_list:
             raw_active_mins = int(sum(active_mins_list) / len(active_mins_list))
@@ -8520,29 +8961,19 @@ class FaceTrackerEngine:
 
         # 5. Doctors / Clinical Specialists Present vs Enrolled (Strictly Medanta Hospital only)
         if org_id == 'medanta':
-            if org_members:
-                _doc_kw = ('doctor', 'physician', 'surgeon', 'consultant', 'chairman')
-                total_doctors = sum(
-                    1 for v in org_members
-                    if any(kw in str(v.get('designation') or '').lower() for kw in _doc_kw)
-                    or str(v.get('name') or '').lower().startswith('dr.')
+            _doc_kw = ('doctor', 'physician', 'surgeon', 'consultant', 'chairman')
+            total_doctors = sum(
+                1 for v in org_members
+                if any(kw in str(v.get('designation') or '').lower() for kw in _doc_kw)
+                or str(v.get('name') or '').lower().startswith('dr.')
+            )
+            doctors_present = len({
+                eid for eid, _st, _chk, _hm, _cin, _cout, _dur, u_mem in org_att_rows
+                if u_mem and (
+                    any(kw in str(u_mem.get('designation') or '').lower() for kw in _doc_kw)
+                    or str(u_mem.get('name') or '').lower().startswith('dr.')
                 )
-            else:
-                cur.execute(f"""
-                    SELECT COUNT(*) FROM unique_visitors
-                    WHERE {org_uv}
-                    AND (designation LIKE '%Doctor%' OR designation LIKE '%Physician%' OR designation LIKE '%Surgeon%' OR designation LIKE '%Consultant%' OR designation LIKE '%Chairman%' OR name LIKE 'Dr.%')
-                """)
-                total_doctors = cur.fetchone()[0] or 0
-
-            cur.execute(f"""
-                SELECT COUNT(DISTINCT d.employee_id)
-                FROM daily_attendance d
-                JOIN unique_visitors u ON d.employee_id = u.id
-                WHERE {target_date_sql} AND {org_uv.replace('org_id', 'u.org_id')}
-                AND (u.designation LIKE '%Doctor%' OR u.designation LIKE '%Physician%' OR u.designation LIKE '%Surgeon%' OR u.designation LIKE '%Consultant%' OR u.designation LIKE '%Chairman%' OR u.name LIKE 'Dr.%')
-            """)
-            doctors_present = cur.fetchone()[0] or 0
+            })
             doctors_pct = round((doctors_present / max(1, total_doctors)) * 100, 1)
         else:
             total_doctors = 0
@@ -8573,18 +9004,21 @@ class FaceTrackerEngine:
         work_area_row = cur.fetchone()
         time_at_work_area = round(work_area_row[0], 1) if (work_area_row and work_area_row[0]) else 88.6
 
-        # 9. Demographics breakdown for attendance
-        cur.execute(f"""
-            SELECT 
-                COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) = 'male' THEN s.visitor_id END),
-                COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) = 'female' THEN s.visitor_id END)
-            FROM visitor_sightings s
-            LEFT JOIN unique_visitors u ON s.visitor_id = u.id
-            WHERE {target_sighting_sql}
-        """)
-        gender_row = cur.fetchone()
-        male_cnt = gender_row[0] if gender_row else max(1, staff_present_today - 3)
-        female_cnt = gender_row[1] if gender_row else max(1, staff_present_today - male_cnt)
+        # 9. Demographics breakdown for attendance (resolved across DBs in RAM)
+        cur.execute(f"SELECT DISTINCT s.visitor_id, COALESCE(s.gender, '') FROM visitor_sightings s WHERE {target_sighting_sql}")
+        male_ids = set()
+        female_ids = set()
+        for svid, sg in cur.fetchall():
+            u_m = self.unique_cache_by_id.get(svid)
+            if org_id and org_id != 'all' and u_m and not self.is_org_match(org_id, u_m.get('org_id')):
+                continue
+            g_val = str((u_m.get('gender') if u_m else None) or sg or '').lower()
+            if g_val == 'female':
+                female_ids.add(svid)
+            elif g_val == 'male':
+                male_ids.add(svid)
+        male_cnt = len(male_ids)
+        female_cnt = len(female_ids)
 
         cur.execute('SELECT count(*) FROM blacklist_watchlist WHERE active = 1')
         wl_cnt = cur.fetchone()[0]
@@ -8654,125 +9088,80 @@ class FaceTrackerEngine:
         p = str(period or 'today').lower().strip()
         if org_id is None:
             org_id = self.get_active_org()
-        if org_id and org_id != 'all':
-            if org_id in ('bellwether', 'default'):
-                org_filter = "AND u.org_id IN ('bellwether', 'default')"
-            elif org_id == 'medanta':
-                org_filter = "AND (u.org_id = 'medanta' OR u.org_id IS NULL OR u.org_id = '')"
-            else:
-                org_filter = f"AND u.org_id = '{org_id}'"
-        else:
-            org_filter = ""
         chart_data = []
-
-        # Count distinct individuals (Males + Females) who entered through the entry camera
         entry_cam_filter = "s.camera_id IN (SELECT id FROM cameras WHERE role = 'entry' OR LOWER(name) LIKE '%entry%' OR LOWER(name) LIKE '%inbound%' UNION SELECT 'main')"
 
         if p == 'today':
-            cur.execute(f'''
-                SELECT 
-                    strftime('%H:00', s.timestamp) as hr,
-                    COUNT(DISTINCT s.visitor_id) as total_unique,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) = 'female' THEN s.visitor_id END) as females,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) != 'female' THEN s.visitor_id END) as males
-                FROM visitor_sightings s
-                LEFT JOIN unique_visitors u ON s.visitor_id = u.id
-                WHERE date(s.timestamp) = date('now', '+330 minutes')
-                  AND {entry_cam_filter} {org_filter}
-                GROUP BY hr
-            ''')
-            hour_data = {r[0]: {'total': r[1], 'females': r[2], 'males': r[3]} for r in cur.fetchall()}
-            hrs = range(0, 24) if self.is_shiftless_org(org_id) else range(8, 20)
-            for h in hrs:
-                lbl = f"{h:02d}:00"
-                hd = hour_data.get(lbl, {'total': 0, 'males': 0, 'females': 0})
-                chart_data.append({
-                    'label': lbl,
-                    'count': hd['total'],
-                    'males': hd['males'],
-                    'females': hd['females']
-                })
-
+            key_expr = "strftime('%H:00', s.timestamp)"
+            date_sql = "date(s.timestamp) = date('now', '+330 minutes')"
         elif p == 'yesterday':
-            cur.execute(f'''
-                SELECT 
-                    strftime('%H:00', s.timestamp) as hr,
-                    COUNT(DISTINCT s.visitor_id) as total_unique,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) = 'female' THEN s.visitor_id END) as females,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) != 'female' THEN s.visitor_id END) as males
-                FROM visitor_sightings s
-                LEFT JOIN unique_visitors u ON s.visitor_id = u.id
-                WHERE date(s.timestamp) = date('now', '+330 minutes', '-1 day')
-                  AND {entry_cam_filter} {org_filter}
-                GROUP BY hr
-            ''')
-            hour_data = {r[0]: {'total': r[1], 'females': r[2], 'males': r[3]} for r in cur.fetchall()}
+            key_expr = "strftime('%H:00', s.timestamp)"
+            date_sql = "date(s.timestamp) = date('now', '+330 minutes', '-1 day')"
+        elif p in ('7d', '7 days', '7'):
+            key_expr = "strftime('%m-%d', s.timestamp)"
+            date_sql = "date(s.timestamp) >= date('now', '+330 minutes', '-6 days')"
+        else:
+            key_expr = "strftime('%Y-%m-%d', s.timestamp)"
+            date_sql = "date(s.timestamp) >= date('now', '+330 minutes', '-29 days')"
+
+        cur.execute(f'''
+            SELECT {key_expr}, s.visitor_id, COALESCE(s.gender, ''), COALESCE(s.org_id, '')
+            FROM visitor_sightings s
+            WHERE {date_sql} AND {entry_cam_filter}
+        ''')
+        buckets = {}
+        for bkey, vid, s_gen, s_org in cur.fetchall():
+            if not bkey or not vid:
+                continue
+            u_mem = self.unique_cache_by_id.get(vid)
+            eff_org = (u_mem.get('org_id') if u_mem else None) or s_org
+            if org_id and org_id != 'all' and not self.is_org_match(org_id, eff_org):
+                continue
+            b_sets = buckets.setdefault(bkey, {'total': set(), 'females': set(), 'males': set()})
+            b_sets['total'].add(vid)
+            eff_gen = str((u_mem.get('gender') if u_mem else None) or s_gen or '').lower()
+            if eff_gen == 'female':
+                b_sets['females'].add(vid)
+            else:
+                b_sets['males'].add(vid)
+
+        if p in ('today', 'yesterday'):
             hrs = range(0, 24) if self.is_shiftless_org(org_id) else range(8, 20)
             for h in hrs:
                 lbl = f"{h:02d}:00"
-                hd = hour_data.get(lbl, {'total': 0, 'males': 0, 'females': 0})
+                bs = buckets.get(lbl)
                 chart_data.append({
                     'label': lbl,
-                    'count': hd['total'],
-                    'males': hd['males'],
-                    'females': hd['females']
+                    'count': len(bs['total']) if bs else 0,
+                    'males': len(bs['males']) if bs else 0,
+                    'females': len(bs['females']) if bs else 0
                 })
-
         elif p in ('7d', '7 days', '7'):
-            cur.execute(f'''
-                SELECT 
-                    strftime('%m-%d', s.timestamp) as dy,
-                    COUNT(DISTINCT s.visitor_id) as total_unique,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) = 'female' THEN s.visitor_id END) as females,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) != 'female' THEN s.visitor_id END) as males
-                FROM visitor_sightings s
-                LEFT JOIN unique_visitors u ON s.visitor_id = u.id
-                WHERE date(s.timestamp) >= date('now', '+330 minutes', '-6 days')
-                  AND {entry_cam_filter} {org_filter}
-                GROUP BY dy
-            ''')
-            day_data = {r[0]: {'total': r[1], 'females': r[2], 'males': r[3]} for r in cur.fetchall()}
             today = get_ist_now()
             for i in range(6, -1, -1):
                 d = today - timedelta(days=i)
                 dy_key = d.strftime('%m-%d')
-                lbl = d.strftime('%a %d')
-                dd = day_data.get(dy_key, {'total': 0, 'males': 0, 'females': 0})
+                bs = buckets.get(dy_key)
                 chart_data.append({
-                    'label': lbl,
-                    'count': dd['total'],
-                    'males': dd['males'],
-                    'females': dd['females']
+                    'label': d.strftime('%a %d'),
+                    'count': len(bs['total']) if bs else 0,
+                    'males': len(bs['males']) if bs else 0,
+                    'females': len(bs['females']) if bs else 0
                 })
-
         elif p in ('30d', '30 days', '30'):
-            cur.execute(f'''
-                SELECT 
-                    strftime('%Y-%m-%d', s.timestamp) as dy,
-                    COUNT(DISTINCT s.visitor_id) as total_unique,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) = 'female' THEN s.visitor_id END) as females,
-                    COUNT(DISTINCT CASE WHEN LOWER(COALESCE(u.gender, s.gender, '')) != 'female' THEN s.visitor_id END) as males
-                FROM visitor_sightings s
-                LEFT JOIN unique_visitors u ON s.visitor_id = u.id
-                WHERE date(s.timestamp) >= date('now', '+330 minutes', '-29 days')
-                  AND {entry_cam_filter} {org_filter}
-                GROUP BY dy
-            ''')
-            day_data = {r[0]: {'total': r[1], 'females': r[2], 'males': r[3]} for r in cur.fetchall()}
             today = get_ist_now()
             for b in range(6):
                 b_start = today - timedelta(days=(5 - b) * 5 + 4)
                 b_end = today - timedelta(days=(5 - b) * 5)
                 lbl = f"{b_start.strftime('%d %b')}-{b_end.strftime('%d %b')}"
-                bucket_total = 0
-                bucket_males = 0
-                bucket_females = 0
+                bucket_total = bucket_males = bucket_females = 0
                 for offset in range((5 - b) * 5, (5 - b) * 5 + 5):
                     d_str = (today - timedelta(days=offset)).strftime('%Y-%m-%d')
-                    dd = day_data.get(d_str, {'total': 0, 'males': 0, 'females': 0})
-                    bucket_total += dd['total']
-                    bucket_males += dd['males']
-                    bucket_females += dd['females']
+                    bs = buckets.get(d_str)
+                    if bs:
+                        bucket_total += len(bs['total'])
+                        bucket_males += len(bs['males'])
+                        bucket_females += len(bs['females'])
                 chart_data.append({
                     'label': lbl,
                     'count': bucket_total,
@@ -8789,126 +9178,65 @@ class FaceTrackerEngine:
         fmode = str(filter_mode or '').lower().strip()
         if org_id is None:
             org_id = self.get_active_org()
-        if org_id and org_id != 'all':
-            if org_id in ('bellwether', 'default'):
-                org_filter_uv = "uv.org_id IN ('bellwether', 'default')"
-                org_filter_u = "org_id IN ('bellwether', 'default')"
-            elif org_id == 'medanta':
-                org_filter_uv = "(uv.org_id = 'medanta' OR uv.org_id IS NULL OR uv.org_id = '')"
-                org_filter_u = "(org_id = 'medanta' OR org_id IS NULL OR org_id = '')"
-            else:
-                org_filter_uv = f"(uv.org_id = '{org_id}')"
-                org_filter_u = f"(org_id = '{org_id}')"
+
+        with self.matrix_lock:
+            candidates = [
+                v for v in self.unique_cache
+                if (not org_id or org_id == 'all' or self.is_org_match(org_id, v.get('org_id')))
+                and ((not EMPLOYEE_ONLY_MODE) or bool(v.get('is_enrolled')))
+            ]
+
+        if fmode in ('multi', 'multi_camera', 'multi_cam'):
+            selected_vs = sorted(
+                [v for v in candidates if v.get('previous_camera')],
+                key=lambda v: str(v.get('last_seen') or ''),
+                reverse=True
+            )[:limit]
+        elif fmode in ('blacklisted', 'blacklist'):
+            selected_vs = sorted(
+                [v for v in candidates if v.get('is_blacklisted')],
+                key=lambda v: str(v.get('last_seen') or ''),
+                reverse=True
+            )[:limit]
         else:
-            org_filter_uv = "1=1"
-            org_filter_u = "1=1"
-        if EMPLOYEE_ONLY_MODE:
-            org_filter_uv = f"{org_filter_uv} AND COALESCE(uv.is_enrolled, 0) = 1"
-            org_filter_u = f"{org_filter_u} AND COALESCE(is_enrolled, 0) = 1"
-        
-        try:
-            if fmode in ('multi', 'multi_camera', 'multi_cam'):
-                # Fetch only visitors observed across more than 1 distinct camera (0ms using indexed previous_camera)
-                cur.execute(f'''
-                    SELECT 
-                        uv.id, uv.gender, uv.last_seen, uv.last_camera, uv.is_blacklisted, uv.blacklist_reason, 
-                        uv.photo_b64, uv.crops_json, uv.total_sightings, uv.age, uv.gender_locked, 
-                        uv.previous_camera, uv.previous_camera_name, uv.first_seen,
-                        2 AS camera_count,
-                        COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
-                        0.95 AS max_confidence,
-                        0.90 AS avg_confidence
-                    FROM unique_visitors uv
-                    WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.previous_camera IS NOT NULL AND {org_filter_uv}
-                    ORDER BY uv.last_seen DESC
-                    LIMIT ?
-                ''', (limit,))
-            elif fmode in ('blacklisted', 'blacklist'):
-                # Fetch only blacklisted visitors
-                cur.execute(f'''
-                    SELECT 
-                        uv.id, uv.gender, uv.last_seen, uv.last_camera, uv.is_blacklisted, uv.blacklist_reason, 
-                        uv.photo_b64, uv.crops_json, uv.total_sightings, uv.age, uv.gender_locked, 
-                        uv.previous_camera, uv.previous_camera_name, uv.first_seen,
-                        CASE WHEN uv.previous_camera IS NOT NULL THEN 2 ELSE 1 END AS camera_count,
-                        COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
-                        0.99 AS max_confidence,
-                        0.95 AS avg_confidence
-                    FROM unique_visitors uv
-                    WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.is_blacklisted = 1 AND {org_filter_uv}
-                    ORDER BY uv.last_seen DESC
-                    LIMIT ?
-                ''', (limit,))
-            else:
-                # Default query: prioritize blacklisted and multi-camera visitors combined with latest sightings
-                cur.execute(f'''
-                    WITH blacklisted_all AS (
-                        SELECT 
-                            uv.id, uv.gender, uv.last_seen, uv.last_camera, uv.is_blacklisted, uv.blacklist_reason, 
-                            uv.photo_b64, uv.crops_json, uv.total_sightings, uv.age, uv.gender_locked, 
-                            uv.previous_camera, uv.previous_camera_name, uv.first_seen,
-                            CASE WHEN uv.previous_camera IS NOT NULL THEN 2 ELSE 1 END AS camera_count,
-                            COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
-                            0.99 AS max_confidence,
-                            0.95 AS avg_confidence
-                        FROM unique_visitors uv
-                        WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.is_blacklisted = 1 AND {org_filter_uv}
-                        ORDER BY uv.last_seen DESC
-                        LIMIT 20
-                    ),
-                    multi_cams AS (
-                        SELECT 
-                            uv.id, uv.gender, uv.last_seen, uv.last_camera, uv.is_blacklisted, uv.blacklist_reason, 
-                            uv.photo_b64, uv.crops_json, uv.total_sightings, uv.age, uv.gender_locked, 
-                            uv.previous_camera, uv.previous_camera_name, uv.first_seen,
-                            2 AS camera_count,
-                            uv.previous_camera || ',' || uv.last_camera AS cameras_seen_csv,
-                            0.95 AS max_confidence,
-                            0.90 AS avg_confidence
-                        FROM unique_visitors uv
-                        WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.previous_camera IS NOT NULL AND {org_filter_uv}
-                        ORDER BY uv.last_seen DESC
-                        LIMIT ?
-                    ),
-                    top_recent_uv AS (
-                        SELECT * FROM unique_visitors
-                        WHERE ((photo_b64 IS NOT NULL AND photo_b64 != '') OR is_enrolled = 1) AND {org_filter_u}
-                        ORDER BY last_seen DESC
-                        LIMIT ?
-                    ),
-                    recent_all AS (
-                        SELECT 
-                            uv.id, uv.gender, uv.last_seen, uv.last_camera, uv.is_blacklisted, uv.blacklist_reason, 
-                            uv.photo_b64, uv.crops_json, uv.total_sightings, uv.age, uv.gender_locked, 
-                            uv.previous_camera, uv.previous_camera_name, uv.first_seen,
-                            CASE WHEN uv.previous_camera IS NOT NULL THEN 2 ELSE 1 END AS camera_count,
-                            COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
-                            0.95 AS max_confidence,
-                            0.90 AS avg_confidence
-                        FROM top_recent_uv uv
-                        ORDER BY uv.last_seen DESC
-                    ),
-                    combined_recent AS (
-                        SELECT * FROM multi_cams
-                        UNION
-                        SELECT * FROM recent_all
-                        ORDER BY last_seen DESC
-                        LIMIT ?
-                    )
-                    SELECT * FROM blacklisted_all
-                    UNION
-                    SELECT * FROM combined_recent
-                    ORDER BY last_seen DESC
-                    LIMIT ?
-                ''', (limit, limit, limit, limit))
-        except Exception as e:
-            print("[GET_RECENT_VISITORS ERROR]", e)
-            cur.execute(f'''
-                SELECT id, gender, last_seen, last_camera, is_blacklisted, blacklist_reason, photo_b64, crops_json, total_sightings, age, 0, NULL, NULL, last_seen, 1, last_camera, 0.85, 0.85
-                FROM unique_visitors 
-                WHERE ((photo_b64 IS NOT NULL AND photo_b64 != '') OR is_enrolled = 1) AND {org_filter_u}
-                ORDER BY last_seen DESC LIMIT ?
-            ''', (limit,))
+            blk_vs = sorted([v for v in candidates if v.get('is_blacklisted')], key=lambda v: str(v.get('last_seen') or ''), reverse=True)[:20]
+            blk_ids = {v.get('id') for v in blk_vs}
+            rest_vs = sorted([v for v in candidates if v.get('id') not in blk_ids], key=lambda v: (1 if v.get('last_seen') else 0, str(v.get('last_seen') or '')), reverse=True)
+            selected_vs = (blk_vs + rest_vs)[:limit]
+
+        sel_ids = [v['id'] for v in selected_vs if v.get('id')]
+        photos_map = self._get_employee_photos_batch(sel_ids) if sel_ids else {}
+        fetched_rows = []
+        for v in selected_vs:
+            vid = v['id']
+            p_info = photos_map.get(vid) or {}
+            p_b64 = v.get('photo_b64') or p_info.get('photo_b64') or ''
+            crops_val = v.get('crops') if v.get('crops') is not None else (p_info.get('crops') or [])
+            crops_str = json.dumps(crops_val) if crops_val else None
+            prev_cam = v.get('previous_camera')
+            last_cam = v.get('last_camera')
+            cam_cnt = 2 if prev_cam else 1
+            cams_csv = f"{prev_cam},{last_cam}" if (prev_cam and last_cam) else (last_cam or '')
+            fetched_rows.append((
+                vid,
+                v.get('gender'),
+                v.get('last_seen'),
+                last_cam,
+                1 if v.get('is_blacklisted') else 0,
+                v.get('blacklist_reason'),
+                p_b64,
+                crops_str,
+                v.get('total_sightings', 1),
+                v.get('age', 32),
+                1 if v.get('gender_locked') else 0,
+                prev_cam,
+                v.get('previous_camera_name'),
+                v.get('first_seen') or v.get('last_seen'),
+                cam_cnt,
+                cams_csv,
+                0.99 if v.get('is_blacklisted') else 0.95,
+                0.95 if v.get('is_blacklisted') else 0.90,
+            ))
 
         CAMERA_FALLBACKS = {
             'staff': 'Staff Inbound Entry',
@@ -8923,7 +9251,6 @@ class FaceTrackerEngine:
             'base_exit': '1st Basement Exit',
         }
 
-        fetched_rows = cur.fetchall()
         today_str_check = get_ist_now().strftime('%Y-%m-%d')
         self._ensure_daily_cache_date(today_str_check)
         vis_ids = list({r[0] for r in fetched_rows if r and r[0]})
@@ -9182,7 +9509,8 @@ class FaceTrackerEngine:
 
             rows.append({
                 'id': vis_id,
-                'emp_code': vis_id,
+                'emp_code': v_mem.get('emp_code') or vis_id,
+                'db_key': v_mem.get('db_key') or 'default',
                 'name': display_name,
                 'display_name': display_name,
                 'registered_name': reg_name,
@@ -9387,8 +9715,9 @@ class FaceTrackerEngine:
                 continue
             if q:
                 v_name = str(v.get('name') or '').lower()
+                v_code = str(v.get('emp_code') or '').lower()
                 v_desig = str(v.get('designation') or '').lower()
-                if q not in vid.lower() and q not in v_name and q not in v_dept.lower() and q not in v_desig:
+                if q not in vid.lower() and q not in v_code and q not in v_name and q not in v_dept.lower() and q not in v_desig:
                     continue
             filtered.append(v)
 
@@ -9578,7 +9907,8 @@ class FaceTrackerEngine:
 
             items.append({
                 'id': vis_id,
-                'emp_code': vis_id,
+                'emp_code': v.get('emp_code') or vis_id,
+                'db_key': v.get('db_key') or 'default',
                 'name': display_name,
                 'display_name': display_name,
                 'registered_name': reg_name,
@@ -10116,6 +10446,11 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             active_org = tracker.get_active_org()
             return self.send_json(200, {'orgs': orgs, 'active_org_id': active_org})
 
+        if path == '/api/face-dbs':
+            params = urllib.parse.parse_qs(parsed.query)
+            org_id = params.get('org_id', [tracker.get_active_org()])[0]
+            return self.send_json(200, {'face_dbs': tracker.get_face_dbs(org_id=org_id), 'org_id': org_id})
+
         if path == '/api/unmatched-captures':
             params = urllib.parse.parse_qs(parsed.query)
             org_id = params.get('org_id', [tracker.get_active_org()])[0]
@@ -10406,10 +10741,11 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             s_end = body.get('shift_end') or '18:00'
             e_thresh = int(body.get('early_threshold_mins') or 30)
             is_ign = bool(body.get('is_ignored', False))
+            db_key = (body.get('db_key') or body.get('face_db') or '').strip() or None
             prof = tracker.enroll_employee(
                 name=name, employee_id=emp_id, department=dept, designation=desig,
                 photo_b64=photo, photos_b64=photos, existing_id=exist_id, org_id=org_id,
-                shift_name=s_name, shift_start=s_start, shift_end=s_end, early_threshold_mins=e_thresh, is_ignored=is_ign
+                shift_name=s_name, shift_start=s_start, shift_end=s_end, early_threshold_mins=e_thresh, is_ignored=is_ign, db_key=db_key
             )
             return self.send_json(200, {'success': True, 'employee': prof, 'employees': tracker.get_recent_visitors(limit=100, org_id=org_id)})
 
@@ -10481,7 +10817,11 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-            tracker.async_db_execute("UPDATE unique_visitors SET name = ?, department = ?, designation = ?, restricted_cameras = ?, shift_name = ?, shift_start = ?, shift_end = ?, early_threshold_mins = ?, is_ignored = ?, is_enrolled = 1 WHERE id = ?", (prof.get('name'), prof.get('department'), prof.get('designation'), restr_json, prof.get('shift_name', 'General Shift'), prof.get('shift_start', '09:00'), prof.get('shift_end', '18:00'), prof.get('early_threshold_mins', 30), 1 if prof.get('is_ignored') else 0, emp_id))
+            tracker.async_db_execute(
+                "UPDATE unique_visitors SET name = ?, department = ?, designation = ?, restricted_cameras = ?, shift_name = ?, shift_start = ?, shift_end = ?, early_threshold_mins = ?, is_ignored = ?, is_enrolled = 1 WHERE id = ?",
+                (prof.get('name'), prof.get('department'), prof.get('designation'), restr_json, prof.get('shift_name', 'General Shift'), prof.get('shift_start', '09:00'), prof.get('shift_end', '18:00'), prof.get('early_threshold_mins', 30), 1 if prof.get('is_ignored') else 0, emp_id),
+                db_path=tracker._get_visitor_db_path(emp_id)
+            )
             return self.send_json(200, {'success': True, 'employee': prof, 'employees': tracker.get_recent_visitors(limit=100)})
 
         if path in ('/api/zone-intrusions/acknowledge', '/api/employees/zone-intrusions/acknowledge'):
@@ -10553,9 +10893,10 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             rtsp = (body.get('rtsp') or '').strip()
             role = (body.get('role') or '').strip() or 'entry'
             org_id = (body.get('org_id') or '').strip() or tracker.get_active_org()
+            face_dbs = body.get('face_dbs') if 'face_dbs' in body else None
             if not name or not rtsp:
                 return self.send_json(400, {'error': 'Camera name and RTSP stream URL are required'})
-            cam = tracker.add_camera(name, location, rtsp, role=role, org_id=org_id)
+            cam = tracker.add_camera(name, location, rtsp, role=role, org_id=org_id, face_dbs=face_dbs)
             org_cams = tracker.get_cameras(org_id=org_id)
             return self.send_json(200, {'success': True, 'camera': cam, 'camera_id': cam['id'], 'cameras': org_cams})
 
@@ -10580,9 +10921,10 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             rtsp = (body.get('rtsp') or '').strip()
             role = (body.get('role') or '').strip() or None
             org_id = (body.get('org_id') or '').strip() or tracker.get_active_org()
+            face_dbs = body.get('face_dbs') if 'face_dbs' in body else None
             if not camera_id:
                 return self.send_json(400, {'error': 'Missing camera_id'})
-            ok, res = tracker.edit_camera(camera_id, name, location, rtsp, role=role, org_id=org_id)
+            ok, res = tracker.edit_camera(camera_id, name, location, rtsp, role=role, org_id=org_id, face_dbs=face_dbs)
             if ok:
                 org_cams = tracker.get_cameras(org_id=org_id)
                 return self.send_json(200, {'success': True, 'camera': res, 'cameras': org_cams, 'active': tracker.active_camera})

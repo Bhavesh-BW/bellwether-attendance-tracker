@@ -71,6 +71,7 @@ const fmtTime = (ts) => {
 export default function EmployeeRegistry({
   visitors = [],
   cameras = [],
+  faceDbs = [],
   onDataRefresh,
   onSelectEmployee,
   autoEnrollEnabled = true,
@@ -889,7 +890,26 @@ export default function EmployeeRegistry({
   const [editForm, setEditForm] = useState({});
   const [saving, setSaving] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
-  const [addForm, setAddForm] = useState({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30, is_ignored: false });
+  const [addForm, setAddForm] = useState({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30, is_ignored: false, db_key: '' });
+  const [fetchedFaceDbs, setFetchedFaceDbs] = useState([]);
+  useEffect(() => {
+    if (Array.isArray(faceDbs) && faceDbs.length > 0) return;
+    const reqOrg = activeOrgId || 'medanta';
+    fetch(`/api/face-dbs?org_id=${encodeURIComponent(reqOrg)}`, { cache: 'no-store' })
+      .then(r => r.json())
+      .then(data => {
+        if (data && Array.isArray(data.face_dbs)) setFetchedFaceDbs(data.face_dbs);
+      })
+      .catch(() => {});
+  }, [activeOrgId, faceDbs]);
+  const availableFaceDbs = (Array.isArray(faceDbs) && faceDbs.length > 0) ? faceDbs : fetchedFaceDbs;
+  const defaultDbKey = useMemo(() => {
+    if (availableFaceDbs.length === 0) return 'default';
+    return (availableFaceDbs.find(d => d.id === 'gurugram') || availableFaceDbs[0]).id;
+  }, [availableFaceDbs]);
+  const selectedDbKey = (addForm.db_key && availableFaceDbs.some(d => d.id === addForm.db_key))
+    ? addForm.db_key
+    : defaultDbKey;
   const [facePhotos, setFacePhotos] = useState([]);
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState(null);
@@ -1400,6 +1420,7 @@ export default function EmployeeRegistry({
 
     setAdding(true);
     try {
+      const targetDbObj = availableFaceDbs.find(d => d.id === selectedDbKey);
       const res = await fetch('/api/employees/enroll', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1411,6 +1432,7 @@ export default function EmployeeRegistry({
           photo_b64: facePhotos[0] || undefined,
           photos_b64: facePhotos.length > 0 ? facePhotos : undefined,
           org_id: activeOrgId || undefined,
+          db_key: selectedDbKey || undefined,
           shift_name: addForm.shift_name || 'General Shift',
           shift_start: addForm.shift_start || '09:00',
           shift_end: addForm.shift_end || '18:00',
@@ -1421,8 +1443,9 @@ export default function EmployeeRegistry({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Enroll failed');
       const assignedName = data.employee?.name || data.employee?.id || empName;
-      showNotice(`✓ Added & enrolled profile ${assignedName} with ${facePhotos.length || 1} angle biometric vector(s)`);
-      setAddForm({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30, is_ignored: false });
+      const dbNotice = targetDbObj?.label ? ` in ${targetDbObj.label} DB` : '';
+      showNotice(`✓ Added & enrolled profile ${assignedName}${dbNotice} with ${facePhotos.length || 1} angle biometric vector(s)`);
+      setAddForm({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30, is_ignored: false, db_key: selectedDbKey });
       clearPhotos();
       setAddOpen(false);
       setSortBy('latest_seen');
@@ -1849,6 +1872,21 @@ export default function EmployeeRegistry({
                 </select>
               </div>
 
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                <label style={{ fontSize: '11px', fontWeight: '700', color: '#475569' }}>Face Database</label>
+                <select
+                  value={selectedDbKey}
+                  onChange={e => setAddForm(p => ({ ...p, db_key: e.target.value }))}
+                  style={{ padding: '6px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', backgroundColor: '#fff', outline: 'none', cursor: 'pointer', fontWeight: '600', color: '#0f172a' }}
+                >
+                  {(availableFaceDbs.length > 0 ? availableFaceDbs : [{ id: 'default', label: 'Default DB' }]).map(db => (
+                    <option key={db.id} value={db.id}>
+                      {db.label}{typeof db.count === 'number' ? ` (${db.count.toLocaleString()})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <label style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -2056,7 +2094,7 @@ export default function EmployeeRegistry({
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
                   {adding ? 'Saving...' : 'Save'}
                 </button>
-                <button type="button" onClick={() => { setAddOpen(false); clearPhotos(); setAddForm({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '' }); }}
+                <button type="button" onClick={() => { setAddOpen(false); clearPhotos(); setAddForm({ name: '', department: 'General Staff', designation: 'Staff Member', employee_id: '', shift_name: 'General Shift', shift_start: '09:00', shift_end: '18:00', early_threshold_mins: 30, is_ignored: false, db_key: selectedDbKey }); }}
                   style={{ padding: '6px 12px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#fff', fontSize: '12px', cursor: 'pointer', color: '#64748b' }}>
                   Cancel
                 </button>

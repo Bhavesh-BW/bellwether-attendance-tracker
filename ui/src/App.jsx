@@ -46,6 +46,8 @@ export default function App() {
   const [alerts, setAlerts] = useState([]);
   const [activeAlert, setActiveAlert] = useState(null);
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const soundEnabledRef = useRef(false);
+  soundEnabledRef.current = soundEnabled;
   const [autoEnrollEnabled, setAutoEnrollEnabled] = useState(true);
   const [registrySection, setRegistrySection] = useState('details');
   const [loading, setLoading] = useState(true);
@@ -55,6 +57,7 @@ export default function App() {
   const [refreshTick, setRefreshTick] = useState(0);
   const periodReqIdRef = useRef(0);
   const [orgs, setOrgs] = useState([]);
+  const [faceDbs, setFaceDbs] = useState([]);
 
   // URL query parameter org locking (e.g. ?org=medanta or ?org_id=medanta)
   const urlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -78,14 +81,15 @@ export default function App() {
     const reqOrg = activeOrgIdRef.current || 'bellwether';
     try {
       const ts = Date.now();
-      const [kpiRes, camRes, trendRes, visRes, watchRes, alertRes, orgRes] = await Promise.all([
+      const [kpiRes, camRes, trendRes, visRes, watchRes, alertRes, orgRes, faceDbRes] = await Promise.all([
         fetch(`/api/kpis?range=${encodeURIComponent(reqRange)}&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/cameras?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/traffic-trend?range=${encodeURIComponent(reqRange)}&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/visitors?limit=100&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/watchlist?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/alerts?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-        fetch(`/api/orgs?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
+        fetch(`/api/orgs?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
+        fetch(`/api/face-dbs?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
       ]);
 
       // Ignore stale responses if the user switched org mid-flight
@@ -114,7 +118,25 @@ export default function App() {
       if (trendRes && periodStillMatches) setTrendData(trendRes);
       if (visRes && Array.isArray(visRes)) setVisitors(visRes);
       if (watchRes) setWatchlist(watchRes);
-      if (alertRes) setAlerts(alertRes);
+      if (alertRes && Array.isArray(alertRes)) {
+        setAlerts(alertRes);
+        if (seenAlertIdsRef.current === null) {
+          seenAlertIdsRef.current = new Set(alertRes.map(a => a?.id).filter(Boolean).map(x => String(x).toLowerCase()));
+        } else {
+          const newAlerts = alertRes.filter(a => {
+            const aid = a?.id ? String(a.id).toLowerCase() : null;
+            return aid && !seenAlertIdsRef.current.has(aid) && !dismissedAlertIdsRef.current.has(aid);
+          });
+          if (newAlerts.length > 0) {
+            newAlerts.forEach(a => seenAlertIdsRef.current.add(String(a.id).toLowerCase()));
+            const newest = newAlerts[0];
+            if (soundEnabledRef.current) {
+              playTacticalChime();
+            }
+            setActiveAlert(newest);
+          }
+        }
+      }
       if (orgRes?.orgs) {
         setOrgs(orgRes.orgs);
         if (!isOrgLocked && orgRes.active_org_id && orgRes.active_org_id !== activeOrgIdRef.current && !localStorage.getItem('user_switched_org')) {
@@ -122,6 +144,9 @@ export default function App() {
           setActiveOrgId(srvOrg);
           activeOrgIdRef.current = srvOrg;
         }
+      }
+      if (faceDbRes && Array.isArray(faceDbRes.face_dbs)) {
+        setFaceDbs(faceDbRes.face_dbs);
       }
     } catch (e) {
       console.error("Fetch data error:", e);
@@ -201,35 +226,63 @@ export default function App() {
     return () => window.removeEventListener('face-tracker-refresh', handleInstantRefresh);
   }, [fetchData]);
 
-  const dismissedTargetsRef = useRef(new Set());
+  const dismissedAlertIdsRef = useRef(new Set());
+  const seenAlertIdsRef = useRef(null);
 
   // Connect to SSE real-time alert stream
   useEffect(() => {
     let evtSource = null;
+    const handleIncomingAlert = (rawPayload, isZone = false) => {
+      const alertPayload = isZone
+        ? {
+            id: rawPayload.id,
+            watchlist_id: rawPayload.employee_id || rawPayload.id,
+            person_name: rawPayload.employee_name || rawPayload.employee_id || 'Staff Member',
+            reason: `Restricted Zone Intrusion (${rawPayload.department || 'Staff'})`,
+            camera_id: rawPayload.camera_id,
+            camera_name: rawPayload.camera_name || rawPayload.camera_id,
+            confidence: 99.0,
+            photo_b64: rawPayload.face_crop_b64 || rawPayload.photo_b64 || '',
+            timestamp: rawPayload.timestamp,
+            _isZoneIntrusion: true
+          }
+        : rawPayload;
+
+      const aid = alertPayload.id ? String(alertPayload.id).toLowerCase() : null;
+      if (aid && dismissedAlertIdsRef.current.has(aid)) {
+        return;
+      }
+      if (aid) {
+        if (seenAlertIdsRef.current === null) {
+          seenAlertIdsRef.current = new Set([aid]);
+        } else {
+          seenAlertIdsRef.current.add(aid);
+        }
+      }
+
+      if (soundEnabledRef.current) {
+        playTacticalChime();
+      }
+      setActiveAlert(alertPayload);
+      if (!isZone) {
+        setAlerts((prev) => [alertPayload, ...(prev || []).filter(a => a.id !== alertPayload.id)]);
+      }
+    };
+
     try {
       evtSource = new EventSource('/api/alerts/events');
       evtSource.addEventListener('alert', (e) => {
         try {
-          const alertPayload = JSON.parse(e.data);
-          const wid = alertPayload.watchlist_id ? String(alertPayload.watchlist_id).toLowerCase() : null;
-          const name = alertPayload.person_name ? String(alertPayload.person_name).toLowerCase() : null;
-          const aid = alertPayload.id ? String(alertPayload.id).toLowerCase() : null;
-
-          if (
-            (wid && dismissedTargetsRef.current.has(wid)) ||
-            (name && dismissedTargetsRef.current.has(name)) ||
-            (aid && dismissedTargetsRef.current.has(aid))
-          ) {
-            return;
-          }
-
-          if (soundEnabled) {
-            playTacticalChime();
-          }
-          setActiveAlert(alertPayload);
-          setAlerts((prev) => [alertPayload, ...(prev || []).filter(a => a.id !== alertPayload.id)]);
+          handleIncomingAlert(JSON.parse(e.data), false);
         } catch (err) {
           console.error("Error processing SSE alert event:", err);
+        }
+      });
+      evtSource.addEventListener('zone_intrusion', (e) => {
+        try {
+          handleIncomingAlert(JSON.parse(e.data), true);
+        } catch (err) {
+          console.error("Error processing SSE zone_intrusion event:", err);
         }
       });
       evtSource.onerror = () => {
@@ -243,27 +296,22 @@ export default function App() {
         evtSource.close();
       }
     };
-  }, [soundEnabled]);
+  }, []);
 
-  const handleDismissAlert = (targetIdOrName) => {
-    if (targetIdOrName) {
-      dismissedTargetsRef.current.add(String(targetIdOrName).toLowerCase());
-      if (activeAlert?.watchlist_id) dismissedTargetsRef.current.add(String(activeAlert.watchlist_id).toLowerCase());
-      if (activeAlert?.person_name) dismissedTargetsRef.current.add(String(activeAlert.person_name).toLowerCase());
-      if (activeAlert?.id) dismissedTargetsRef.current.add(String(activeAlert.id).toLowerCase());
-
+  const handleDismissAlert = useCallback((dismissedAlert) => {
+    const aid = (typeof dismissedAlert === 'object' && dismissedAlert !== null)
+      ? dismissedAlert.id
+      : dismissedAlert;
+    if (aid) {
+      dismissedAlertIdsRef.current.add(String(aid).toLowerCase());
       fetch('/api/alerts/dismiss', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          watchlist_id: activeAlert?.watchlist_id,
-          person_name: activeAlert?.person_name,
-          id: activeAlert?.id
-        })
+        body: JSON.stringify({ id: aid })
       }).catch(() => { });
     }
     setActiveAlert(null);
-  };
+  }, []);
 
   // Periodic polling for KPIs and visitor logs
   useEffect(() => {
@@ -288,12 +336,19 @@ export default function App() {
     }
   };
 
-  const handleAddCamera = async ({ name, location, rtsp, role }) => {
+  const handleAddCamera = async ({ name, location, rtsp, role, face_dbs }) => {
     try {
       const res = await fetch('/api/cameras/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, location: location || name, rtsp, role: role || 'entry', org_id: activeOrgIdRef.current })
+        body: JSON.stringify({
+          name,
+          location: location || name,
+          rtsp,
+          role: role || 'entry',
+          org_id: activeOrgIdRef.current,
+          face_dbs: Array.isArray(face_dbs) ? face_dbs : []
+        })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to add camera');
@@ -324,12 +379,20 @@ export default function App() {
     }
   };
 
-  const handleEditCamera = async ({ id, name, location, rtsp, role }) => {
+  const handleEditCamera = async ({ id, name, location, rtsp, role, face_dbs }) => {
     try {
       const res = await fetch('/api/cameras/edit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, name, location, rtsp, role, org_id: activeOrgIdRef.current })
+        body: JSON.stringify({
+          id,
+          name,
+          location,
+          rtsp,
+          role,
+          org_id: activeOrgIdRef.current,
+          face_dbs: Array.isArray(face_dbs) ? face_dbs : []
+        })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to edit camera');
@@ -1024,6 +1087,7 @@ export default function App() {
           <LiveHudFeed
             activeCamera={activeCamera}
             cameras={cameras}
+            faceDbs={faceDbs}
             onSwitchCamera={handleSwitchCamera}
             onAddCamera={handleAddCamera}
             onEditCamera={handleEditCamera}
@@ -1054,6 +1118,7 @@ export default function App() {
           <LiveHudFeed
             activeCamera={activeCamera}
             cameras={cameras}
+            faceDbs={faceDbs}
             onSwitchCamera={handleSwitchCamera}
             onAddCamera={handleAddCamera}
             onEditCamera={handleEditCamera}
@@ -1083,6 +1148,7 @@ export default function App() {
       <EmployeeRegistry
         visitors={visitors}
         cameras={cameras}
+        faceDbs={faceDbs}
         onDataRefresh={fetchData}
         onSelectEmployee={(id) => setSelectedJourneyId(id)}
         autoEnrollEnabled={autoEnrollEnabled}

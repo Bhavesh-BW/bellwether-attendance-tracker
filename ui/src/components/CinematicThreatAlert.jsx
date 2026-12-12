@@ -4,6 +4,10 @@ import { playTacticalChime, TACTICAL_CHIME_B64, getOrCreateAudioContext } from '
 export default function CinematicThreatAlert({ alert, onDismiss, soundEnabled = true }) {
   const [countdown, setCountdown] = useState(12);
   const audioElemRef = useRef(null);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  const alertKey = alert?.id || `${alert?.watchlist_id || ''}:${alert?.camera_id || ''}:${alert?.timestamp || ''}`;
 
   useEffect(() => {
     if (!alert) return;
@@ -20,7 +24,7 @@ export default function CinematicThreatAlert({ alert, onDismiss, soundEnabled = 
       setCountdown((prev) => {
         if (prev <= 1) {
           clearInterval(timer);
-          onDismiss(alert);
+          if (onDismissRef.current) onDismissRef.current(alert);
           return 0;
         }
         return prev - 1;
@@ -28,9 +32,15 @@ export default function CinematicThreatAlert({ alert, onDismiss, soundEnabled = 
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [alert, soundEnabled, onDismiss]);
+  }, [alertKey, soundEnabled]);
 
   if (!alert) return null;
+
+  const rawConf = Number(alert.confidence);
+  const formattedConf = Number.isFinite(rawConf) && rawConf > 0
+    ? (rawConf <= 1 ? (rawConf * 100).toFixed(1) : rawConf.toFixed(1))
+    : '94.2';
+  const isZone = Boolean(alert._isZoneIntrusion);
 
   return (
     <div className="floating-threat-card" role="alert" aria-live="assertive">
@@ -51,7 +61,7 @@ export default function CinematicThreatAlert({ alert, onDismiss, soundEnabled = 
             gap: '6px'
           }}>
             <span>⚠️</span>
-            <span>BLACKLISTED VISITOR DETECTED</span>
+            <span>{isZone ? 'RESTRICTED ZONE INTRUSION' : 'BLACKLISTED VISITOR DETECTED'}</span>
           </span>
         </div>
 
@@ -140,14 +150,14 @@ export default function CinematicThreatAlert({ alert, onDismiss, soundEnabled = 
             padding: '2px 0',
             fontFamily: 'var(--font-mono)'
           }}>
-            MATCH: {alert.confidence || 94.2}%
+            MATCH: {formattedConf}%
           </div>
         </div>
 
         {/* Perpetrator Intelligence Data */}
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ fontSize: '10px', color: '#f87171', fontWeight: '800', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-            WATCHLIST IDENTIFIED
+            {isZone ? 'ZONE INTRUSION DETECTED' : 'WATCHLIST IDENTIFIED'}
           </div>
           <h3 style={{
             fontSize: '16px',

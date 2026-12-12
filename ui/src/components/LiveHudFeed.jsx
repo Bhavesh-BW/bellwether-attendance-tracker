@@ -9,6 +9,7 @@ function CameraFormModal({
   onSubmit,
   onDeleteCamera,
   cameras = [],
+  faceDbs = [],
   selectedId,
   onSelectCamera,
   camName,
@@ -17,10 +18,22 @@ function CameraFormModal({
   setCamRole,
   camRtsp,
   setCamRtsp,
+  camFaceDbs = [],
+  setCamFaceDbs,
   submitting,
   error
 }) {
   if (!isOpen) return null;
+  const toggleFaceDb = (dbId) => {
+    if (!setCamFaceDbs) return;
+    const cur = Array.isArray(camFaceDbs) ? camFaceDbs : [];
+    if (cur.includes(dbId)) {
+      setCamFaceDbs(cur.filter((x) => x !== dbId));
+    } else {
+      setCamFaceDbs([...cur, dbId]);
+    }
+  };
+  const selectedDbLabels = (Array.isArray(camFaceDbs) ? camFaceDbs : []).map((id) => faceDbs.find((d) => d.id === id)?.label || id);
   return (
     <div
       style={{
@@ -145,6 +158,65 @@ function CameraFormModal({
             </span>
           </div>
 
+          {faceDbs.length > 0 && (
+            <div style={{ marginBottom: '14px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                <label style={{ fontSize: '12px', fontWeight: '700', color: '#334155' }}>Search Face Databases:</label>
+                {camFaceDbs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCamFaceDbs && setCamFaceDbs([])}
+                    style={{ background: 'none', border: 'none', fontSize: '11px', color: '#0284c7', fontWeight: '700', cursor: 'pointer', padding: 0 }}
+                  >
+                    Reset to All DBs
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                {faceDbs.map((db) => {
+                  const checked = (camFaceDbs || []).includes(db.id);
+                  return (
+                    <label
+                      key={db.id}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '7px',
+                        padding: '7px 11px',
+                        borderRadius: '8px',
+                        border: checked ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
+                        backgroundColor: checked ? '#e0f2fe' : '#f8fafc',
+                        color: checked ? '#0369a1' : '#334155',
+                        fontSize: '12px',
+                        fontWeight: '700',
+                        cursor: 'pointer',
+                        userSelect: 'none'
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleFaceDb(db.id)}
+                        style={{ accentColor: '#0284c7', cursor: 'pointer', margin: 0 }}
+                      />
+                      <span>{db.label}</span>
+                      <span style={{ fontSize: '10px', fontWeight: '600', color: checked ? '#0284c7' : '#64748b', fontFamily: 'monospace' }}>
+                        ({db.filename} • {Number(db.count || 0).toLocaleString()})
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+              <span style={{ fontSize: '11px', color: '#64748b', marginTop: '5px', display: 'block' }}>
+                {selectedDbLabels.length === 0
+                  ? '🌐 Auto mode: Searches across all branch databases in this organization.'
+                  : selectedDbLabels.length === 1
+                    ? `🎯 Single-DB mode: Searches only ${selectedDbLabels[0]}.`
+                    : `🔀 Multi-DB mode: Searches ${selectedDbLabels.join(' + ')} simultaneously.`}
+              </span>
+            </div>
+          )}
+
           {/* 3. RTSP Stream URL */}
           <div style={{ marginBottom: '16px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
@@ -248,6 +320,7 @@ function CameraFormModal({
 export default function LiveHudFeed({
   activeCamera = 'main',
   cameras = [],
+  faceDbs = [],
   onSwitchCamera,
   onAddCamera,
   onEditCamera,
@@ -304,6 +377,11 @@ export default function LiveHudFeed({
     setTimeout(() => {
       setFeedNotification((prev) => (prev && prev.message === message ? null : prev));
     }, 4500);
+  };
+
+  const formatFaceDbsLabel = (cam) => {
+    const arr = Array.isArray(cam?.face_dbs) ? cam.face_dbs : [];
+    return arr.length === 0 ? 'All DBs' : arr.map((id) => faceDbs.find((d) => d.id === id)?.label || id).join(' + ');
   };
 
   const handleFeedClick = async (e, camId) => {
@@ -407,6 +485,7 @@ export default function LiveHudFeed({
   const [newCamLocation, setNewCamLocation] = useState('');
   const [newCamRtsp, setNewCamRtsp] = useState('');
   const [newCamRole, setNewCamRole] = useState('entry');
+  const [newCamFaceDbs, setNewCamFaceDbs] = useState([]);
   const [submittingCam, setSubmittingCam] = useState(false);
   const [addError, setAddError] = useState('');
 
@@ -437,6 +516,7 @@ export default function LiveHudFeed({
     setNewCamLocation('');
     setNewCamRtsp('');
     setNewCamRole('entry');
+    setNewCamFaceDbs([]);
     setAddError('');
     setShowAddModal(true);
   };
@@ -467,7 +547,8 @@ export default function LiveHudFeed({
           name: newCamName.trim(),
           location: newCamName.trim(),
           rtsp: newCamRtsp.trim(),
-          role: newCamRole
+          role: newCamRole,
+          face_dbs: newCamFaceDbs
         });
         if (res && res.success === false) {
           setAddError(res.error || 'Failed to add camera');
@@ -518,6 +599,7 @@ export default function LiveHudFeed({
   const [editCamLocation, setEditCamLocation] = useState('');
   const [editCamRtsp, setEditCamRtsp] = useState('');
   const [editCamRole, setEditCamRole] = useState('entry');
+  const [editCamFaceDbs, setEditCamFaceDbs] = useState([]);
   const [submittingEdit, setSubmittingEdit] = useState(false);
   const [editError, setEditError] = useState('');
 
@@ -529,6 +611,7 @@ export default function LiveHudFeed({
       setEditCamLocation(cam.location || '');
       setEditCamRtsp(cam.rtsp || '');
       setEditCamRole(cam.role || 'entry');
+      setEditCamFaceDbs(Array.isArray(cam.face_dbs) ? cam.face_dbs : []);
     }
   };
 
@@ -540,6 +623,7 @@ export default function LiveHudFeed({
     setEditCamLocation(cam.location || '');
     setEditCamRtsp(cam.rtsp || '');
     setEditCamRole(cam.role || 'entry');
+    setEditCamFaceDbs(Array.isArray(cam.face_dbs) ? cam.face_dbs : []);
     setEditError('');
     setShowEditModal(true);
   };
@@ -565,7 +649,8 @@ export default function LiveHudFeed({
           name: editCamName.trim(),
           location: editCamLocation.trim() || 'Workplace Zone',
           rtsp: editCamRtsp.trim(),
-          role: editCamRole
+          role: editCamRole,
+          face_dbs: editCamFaceDbs
         });
         if (res && res.success === false) {
           setEditError(res.error || 'Failed to update camera');
@@ -1580,12 +1665,15 @@ export default function LiveHudFeed({
         isEdit={false}
         onClose={() => setShowAddModal(false)}
         onSubmit={handleSubmitNewCamera}
+        faceDbs={faceDbs}
         camName={newCamName}
         setCamName={setNewCamName}
         camRole={newCamRole}
         setCamRole={setNewCamRole}
         camRtsp={newCamRtsp}
         setCamRtsp={setNewCamRtsp}
+        camFaceDbs={newCamFaceDbs}
+        setCamFaceDbs={setNewCamFaceDbs}
         submitting={submittingCam}
         error={addError}
       />
@@ -1598,6 +1686,7 @@ export default function LiveHudFeed({
         onSubmit={handleSubmitEditCamera}
         onDeleteCamera={handleDeleteCamera}
         cameras={cameras}
+        faceDbs={faceDbs}
         selectedId={editCamId}
         onSelectCamera={populateEditFields}
         camName={editCamName}
@@ -1606,6 +1695,8 @@ export default function LiveHudFeed({
         setCamRole={setEditCamRole}
         camRtsp={editCamRtsp}
         setCamRtsp={setEditCamRtsp}
+        camFaceDbs={editCamFaceDbs}
+        setCamFaceDbs={setEditCamFaceDbs}
         submitting={submittingEdit}
         error={editError}
       />
@@ -1692,6 +1783,26 @@ export default function LiveHudFeed({
                             <span style={{ fontSize: '10px', padding: '1px 6px', borderRadius: '4px', backgroundColor: roleBadgeBg, color: roleBadgeColor, fontWeight: '700' }}>
                               {roleLabel}
                             </span>
+                            {(() => {
+                              const camDbs = Array.isArray(c.face_dbs) ? c.face_dbs : [];
+                              const dbLabel = formatFaceDbsLabel(c);
+                              return (
+                                <span
+                                  title="Assigned face search database(s)"
+                                  style={{
+                                    fontSize: '10px',
+                                    padding: '1px 6px',
+                                    borderRadius: '4px',
+                                    backgroundColor: camDbs.length > 0 ? '#eef2ff' : '#f1f5f9',
+                                    color: camDbs.length > 0 ? '#4338ca' : '#475569',
+                                    border: camDbs.length > 0 ? '1px solid #c7d2fe' : '1px solid #e2e8f0',
+                                    fontWeight: '700'
+                                  }}
+                                >
+                                  🗄 {dbLabel}
+                                </span>
+                              );
+                            })()}
                             {c.id === activeCamera && (
                               <span style={{ fontSize: '9px', padding: '1px 5px', borderRadius: '4px', backgroundColor: '#e0f2fe', color: '#0369a1', fontWeight: '800' }}>
                                 ACTIVE
