@@ -300,6 +300,7 @@ function CameraFormModal({
 
 export default function LiveHudFeed({
   activeCamera = 'main',
+  activeOrgId = '',
   cameras = [],
   faceDbs = [],
   onSwitchCamera,
@@ -483,12 +484,16 @@ export default function LiveHudFeed({
   };
 
   useEffect(() => {
+    let cancelled = false;
+    setTransits([]);
+    setLatestTransit(null);
     const fetchTransits = async () => {
       try {
-        const res = await fetch('/api/transits');
-        if (res.ok) {
+        const qs = activeOrgId ? `?org_id=${encodeURIComponent(activeOrgId)}` : '';
+        const res = await fetch(`/api/transits${qs}`);
+        if (res.ok && !cancelled) {
           const list = await res.json();
-          if (Array.isArray(list)) {
+          if (Array.isArray(list) && !cancelled) {
             setTransits(list);
             setLatestTransit(list.length > 0 ? list[0] : null);
           }
@@ -499,8 +504,11 @@ export default function LiveHudFeed({
     };
     fetchTransits();
     const timer = setInterval(fetchTransits, 5000);
-    return () => clearInterval(timer);
-  }, []);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeOrgId]);
 
   // Add Camera Modal State
   const [showAddModal, setShowAddModal] = useState(false);

@@ -4227,6 +4227,11 @@ class FaceTrackerEngine:
                 gap_secs_int = int(max(0.0, ep2 - ep1))
                 cam1_obj = CAMERA_SOURCES.get(c1, {'name': c1})
                 cam2_obj = CAMERA_SOURCES.get(c2, {'name': c2})
+                cam1_org = cam1_obj.get('org_id')
+                cam2_org = cam2_obj.get('org_id')
+                if cam1_org and cam2_org and cam1_org != cam2_org:
+                    continue
+                transit_org = cam2_org or cam1_org or u_mem.get('org_id') or ''
                 today_transits.append({
                     'visitor_id': vid,
                     'name': u_mem.get('name') or '',
@@ -4240,18 +4245,24 @@ class FaceTrackerEngine:
                     'elapsed_secs': gap_secs_int,
                     'date': transit_today,
                     'timestamp': t2,
-                    'photo_b64': ''
+                    'photo_b64': '',
+                    'org_id': transit_org
                 })
             seen_pairs = set()
+            org_counts = {}
             for item in reversed(today_transits):
                 pair_key = (item['visitor_id'], item['from_camera'], item['to_camera'])
                 if pair_key in seen_pairs:
                     continue
+                t_org = item.get('org_id') or ''
+                if org_counts.get(t_org, 0) >= 15:
+                    continue
                 seen_pairs.add(pair_key)
+                org_counts[t_org] = org_counts.get(t_org, 0) + 1
                 if len(self.recent_transits) < 10:
                     item['photo_b64'] = self._get_employee_photo(item['visitor_id'], 0)
                 self.recent_transits.append(item)
-                if len(self.recent_transits) >= 15:
+                if len(self.recent_transits) >= 50:
                     break
         except Exception as e:
             print("Error loading initial transits:", e)
@@ -10493,8 +10504,22 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/transits':
+            params = urllib.parse.parse_qs(parsed.query)
+            req_org = (params.get('org_id', [None])[0] or tracker.get_active_org() or '').strip()
             today_str = get_ist_date_str()
-            today_list = [t for t in tracker.recent_transits if t.get('date') == today_str]
+            today_list = []
+            for t in tracker.recent_transits:
+                if t.get('date') != today_str:
+                    continue
+                t_org = (
+                    t.get('org_id')
+                    or CAMERA_SOURCES.get(t.get('to_camera'), {}).get('org_id')
+                    or CAMERA_SOURCES.get(t.get('from_camera'), {}).get('org_id')
+                    or ''
+                )
+                if req_org and req_org != 'all' and t_org != req_org:
+                    continue
+                today_list.append(t)
             return self.send_json(200, today_list)
 
         if path == '/api/watchlist':

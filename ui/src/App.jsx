@@ -1080,6 +1080,7 @@ export default function App() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '24px', marginBottom: '24px' }}>
           <LiveHudFeed
             activeCamera={activeCamera}
+            activeOrgId={activeOrgId}
             cameras={cameras}
             faceDbs={faceDbs}
             onSwitchCamera={handleSwitchCamera}
@@ -1111,6 +1112,7 @@ export default function App() {
         }}>
           <LiveHudFeed
             activeCamera={activeCamera}
+            activeOrgId={activeOrgId}
             cameras={cameras}
             faceDbs={faceDbs}
             onSwitchCamera={handleSwitchCamera}
