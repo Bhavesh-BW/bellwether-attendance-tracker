@@ -82,6 +82,19 @@ def get_ist_str(fmt="%I:%M:%S %p IST"):
     """Returns formatted string in IST."""
     return datetime.now(IST).strftime(fmt)
 
+def _parse_ist_epoch(iso_str) -> float:
+    """Parse an ISO timestamp string (defaulting naive timestamps to IST +05:30) into UTC epoch seconds."""
+    if not iso_str:
+        return 0.0
+    try:
+        s = str(iso_str).strip()
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
 import cv2
 cv2.setNumThreads(2)
 import numpy as np
@@ -3089,10 +3102,7 @@ class FaceTrackerEngine:
         if not opp_epoch:
             iso_cand = matched_visitor.get('last_in_time') if opp_role == 'entry' else matched_visitor.get('exit_time_iso')
             if iso_cand:
-                try:
-                    opp_epoch = datetime.fromisoformat(str(iso_cand).split('+')[0]).timestamp()
-                except Exception:
-                    opp_epoch = 0.0
+                opp_epoch = _parse_ist_epoch(iso_cand)
 
         window_sec = 75.0 if cam_role == 'exit' else 45.0
         if opp_epoch and 0.0 <= (now_epoch - opp_epoch) < window_sec:
@@ -3159,27 +3169,36 @@ class FaceTrackerEngine:
 
         last_cam = matched_visitor.get('last_camera')
         if last_cam and last_cam != cam_id:
-            is_transit = True
+            prev_seen_iso = matched_visitor.get('last_seen')
+            prev_seen_epoch = float(matched_visitor.get('last_seen_epoch') or 0.0)
+            if prev_seen_epoch <= 0.0 and prev_seen_iso:
+                prev_seen_epoch = _parse_ist_epoch(prev_seen_iso)
+            is_same_day_prev = bool(prev_seen_iso and str(prev_seen_iso)[:10] == str(now_iso)[:10])
+            gap_secs = (now_epoch - prev_seen_epoch) if prev_seen_epoch > 0.0 else -1.0
+            is_transit = is_same_day_prev
             prev_cam_obj = CAMERA_SOURCES.get(last_cam, {'name': last_cam})
             prev_cam_name = prev_cam_obj.get('name', last_cam)
-            prev_seen_epoch = matched_visitor.get('last_seen_epoch', now_epoch)
             matched_visitor['previous_camera'] = last_cam
             matched_visitor['previous_camera_name'] = prev_cam_name
             matched_visitor['last_camera'] = cam_id
             matched_visitor['last_seen'] = now_iso
             matched_visitor['last_seen_epoch'] = now_epoch
             last_tr = self.transit_cooldowns.get(visitor_id, 0)
-            if (now_epoch - last_tr) >= 60.0:
+            if is_same_day_prev and 0.0 <= gap_secs <= 86400.0 and (now_epoch - last_tr) >= 60.0:
                 self.transit_cooldowns[visitor_id] = now_epoch
+                gap_secs_int = int(max(0.0, gap_secs))
                 self._broadcast_transit({
                     'visitor_id': visitor_id,
+                    'name': matched_visitor.get('name') or '',
                     'gender': matched_visitor['gender'],
                     'age': matched_visitor.get('age', age or 28),
                     'from_camera': last_cam,
                     'from_camera_name': prev_cam_name,
                     'to_camera': cam_id,
                     'to_camera_name': cam_name,
-                    'dwell_mins': max(1, int((now_epoch - prev_seen_epoch) / 60)),
+                    'dwell_mins': int(gap_secs_int // 60),
+                    'elapsed_secs': gap_secs_int,
+                    'date': str(now_iso)[:10],
                     'timestamp': get_ist_str("%I:%M:%S %p IST"),
                     'org_id': cam_org
                 })
@@ -3918,12 +3937,7 @@ class FaceTrackerEngine:
                     if is_locked:
                         self.locked_genders.add(vis_id)
 
-                    last_seen_epoch = 0.0
-                    if r[3]:
-                        try:
-                            last_seen_epoch = datetime.fromisoformat(r[3]).timestamp()
-                        except Exception:
-                            last_seen_epoch = 0.0
+                    last_seen_epoch = _parse_ist_epoch(r[3])
 
                     emp_c = r[11] if len(r) > 11 and r[11] else vis_id
                     r_name = r[12] if len(r) > 12 else None
@@ -4201,41 +4215,58 @@ class FaceTrackerEngine:
         except Exception as e:
             print("Failed to seed today attendance cache:", e)
 
-        # Seed recent cross-camera transits from database history (resolved cleanly across DBs in memory)
+        # Seed recent cross-camera transits from today's IST sightings only (consecutive camera switches)
         try:
+            transit_today = get_ist_date_str()
             cur.execute('''
-                SELECT s1.visitor_id, s1.camera_id, s1.timestamp, s2.camera_id, s2.timestamp
-                FROM visitor_sightings s1
-                JOIN visitor_sightings s2 ON s1.visitor_id = s2.visitor_id AND s1.camera_id != s2.camera_id AND s2.timestamp > s1.timestamp
-                ORDER BY s2.timestamp DESC LIMIT 30
-            ''')
-            seen_pairs = set()
-            for r in cur.fetchall():
-                vid, c1, t1, c2, t2 = r
+                SELECT visitor_id, camera_id, timestamp
+                FROM visitor_sightings
+                WHERE timestamp LIKE ?
+                ORDER BY timestamp ASC
+            ''', (f"{transit_today}%",))
+            last_cam_by_vid = {}
+            today_transits = []
+            for vid, cam_id, ts_iso in cur.fetchall():
+                prev = last_cam_by_vid.get(vid)
+                last_cam_by_vid[vid] = (cam_id, ts_iso)
+                if not prev or prev[0] == cam_id:
+                    continue
                 u_mem = self.unique_cache_by_id.get(vid)
                 if not u_mem:
                     continue
-                pair_key = (vid, c1, c2)
-                if pair_key in seen_pairs:
+                c1, t1 = prev
+                c2, t2 = cam_id, ts_iso
+                ep1 = _parse_ist_epoch(t1)
+                ep2 = _parse_ist_epoch(t2)
+                if ep1 <= 0.0 or ep2 < ep1:
                     continue
-                seen_pairs.add(pair_key)
+                gap_secs_int = int(max(0.0, ep2 - ep1))
                 cam1_obj = CAMERA_SOURCES.get(c1, {'name': c1})
                 cam2_obj = CAMERA_SOURCES.get(c2, {'name': c2})
-                dt1 = datetime.fromisoformat(t1)
-                dt2 = datetime.fromisoformat(t2)
-                mins = max(1, int((dt2 - dt1).total_seconds() / 60))
-                self.recent_transits.append({
+                today_transits.append({
                     'visitor_id': vid,
+                    'name': u_mem.get('name') or '',
                     'gender': u_mem.get('gender'),
                     'age': u_mem.get('age', 28),
                     'from_camera': c1,
                     'from_camera_name': cam1_obj.get('name', c1),
                     'to_camera': c2,
                     'to_camera_name': cam2_obj.get('name', c2),
-                    'dwell_mins': mins,
+                    'dwell_mins': int(gap_secs_int // 60),
+                    'elapsed_secs': gap_secs_int,
+                    'date': transit_today,
                     'timestamp': t2,
-                    'photo_b64': self._get_employee_photo(vid, 0) if len(self.recent_transits) < 10 else ''
+                    'photo_b64': ''
                 })
+            seen_pairs = set()
+            for item in reversed(today_transits):
+                pair_key = (item['visitor_id'], item['from_camera'], item['to_camera'])
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                if len(self.recent_transits) < 10:
+                    item['photo_b64'] = self._get_employee_photo(item['visitor_id'], 0)
+                self.recent_transits.append(item)
                 if len(self.recent_transits) >= 15:
                     break
         except Exception as e:
@@ -10423,7 +10454,9 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/transits':
-            return self.send_json(200, list(tracker.recent_transits))
+            today_str = get_ist_date_str()
+            today_list = [t for t in tracker.recent_transits if t.get('date') == today_str]
+            return self.send_json(200, today_list)
 
         if path == '/api/watchlist':
             return self.send_json(200, tracker.get_watchlist())

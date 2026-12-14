@@ -459,15 +459,26 @@ export default function LiveHudFeed({
   const [transits, setTransits] = useState([]);
   const [latestTransit, setLatestTransit] = useState(null);
 
+  const formatTransitGap = (t) => {
+    if (!t) return '';
+    if (typeof t.elapsed_secs === 'number' && t.elapsed_secs < 60) return '< 1 min';
+    const mins = Number(t.dwell_mins || 0);
+    if (mins <= 0) return '< 1 min';
+    if (mins < 60) return `${mins} ${mins === 1 ? 'min' : 'mins'}`;
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
+  };
+
   useEffect(() => {
     const fetchTransits = async () => {
       try {
         const res = await fetch('/api/transits');
         if (res.ok) {
           const list = await res.json();
-          if (Array.isArray(list) && list.length > 0) {
+          if (Array.isArray(list)) {
             setTransits(list);
-            setLatestTransit(list[0]);
+            setLatestTransit(list.length > 0 ? list[0] : null);
           }
         }
       } catch (e) {
@@ -955,12 +966,22 @@ export default function LiveHudFeed({
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <span style={{ fontSize: '18px' }}>🔀</span>
             <div style={{ fontSize: '12px', color: '#166534' }}>
-              <strong>CROSS-CAMERA TRANSIT LOGGED:</strong> Staff Member{' '}
-              <strong style={{ fontFamily: 'monospace', color: '#0f172a' }}>{latestTransit.visitor_id}</strong>{' '}
-              ({latestTransit.gender?.toUpperCase() || 'PERSON'}, ~{latestTransit.age || 30}y) transitioned from{' '}
+              <strong>CROSS-CAMERA TRANSIT LOGGED:</strong>{' '}
+              {latestTransit.name && latestTransit.name.trim() && latestTransit.name.trim() !== latestTransit.visitor_id ? (
+                <>
+                  <strong style={{ color: '#0f172a' }}>{latestTransit.name.trim()}</strong>{' '}
+                  (<strong style={{ fontFamily: 'monospace', color: '#0f172a' }}>{latestTransit.visitor_id}</strong>)
+                </>
+              ) : (
+                <>
+                  Staff Member{' '}
+                  <strong style={{ fontFamily: 'monospace', color: '#0f172a' }}>{latestTransit.visitor_id}</strong>
+                </>
+              )}{' '}
+              transitioned from{' '}
               <strong>[{latestTransit.from_camera_name || latestTransit.from_camera}]</strong> ➔{' '}
               <strong>[{latestTransit.to_camera_name || latestTransit.to_camera}]</strong>
-              {latestTransit.dwell_mins ? ` (Dwell: ${latestTransit.dwell_mins} mins)` : ''}
+              {` (Gap: ${formatTransitGap(latestTransit)})`}
             </div>
           </div>
 
