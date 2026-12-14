@@ -278,29 +278,12 @@ def load_cameras_from_db():
     cur.execute("UPDATE cameras SET role = 'exit' WHERE (id LIKE '%exit%' OR name LIKE '%exit%') AND (role IS NULL OR role = 'entry')")
     cur.execute("UPDATE cameras SET role = 'entry' WHERE (id LIKE '%main%' OR name LIKE '%entry%' OR id LIKE '%staff%') AND (role IS NULL)")
 
-    # Register staff entry and exit cameras for medanta (Demo Hospital)
-    cur.execute("INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id, face_dbs) VALUES ('staff', 'Staff Inbound Entry', 'Staff Gate 01 Entry', 'rtsp://124.123.89.162:31554/live/staff', datetime('now'), 'entry', 'medanta', '[]')")
-    cur.execute("INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id, face_dbs) VALUES ('staff_exit', 'Staff Check-Out Exit', 'Staff Gate 02 Exit', 'rtsp://124.123.89.162:31554/live/staff_exit', datetime('now'), 'exit', 'medanta', '[]')")
-    cur.execute("UPDATE cameras SET rtsp = 'rtsp://124.123.89.162:31554/live/staff' WHERE id = 'staff'")
-    cur.execute("UPDATE cameras SET rtsp = 'rtsp://124.123.89.162:31554/live/staff_exit' WHERE id = 'staff_exit'")
     # Remove unreachable/404 streams so they don't consume CPU
     cur.execute("DELETE FROM cameras WHERE id IN ('recep1', 'outside')")
     conn.commit()
 
     cur.execute("SELECT id, name, location, rtsp, role, org_id, COALESCE(face_dbs, '[]') FROM cameras ORDER BY rowid ASC")
     rows = cur.fetchall()
-    if not rows:
-        default_cams = [
-            ('staff', 'Staff Inbound Entry', 'Staff Gate 01 Entry', 'rtsp://124.123.89.162:31554/live/staff', 'entry', 'medanta', '[]'),
-            ('staff_exit', 'Staff Check-Out Exit', 'Staff Gate 02 Exit', 'rtsp://124.123.89.162:31554/live/staff_exit', 'exit', 'medanta', '[]')
-        ]
-        now_ts = get_ist_iso()
-        for cid, cname, cloc, crtsp, crole, corg, cdbs in default_cams:
-            cur.execute('INSERT OR IGNORE INTO cameras (id, name, location, rtsp, created_at, role, org_id, face_dbs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                        (cid, cname, cloc, crtsp, now_ts, crole, corg, cdbs))
-        conn.commit()
-        cur.execute("SELECT id, name, location, rtsp, role, org_id, COALESCE(face_dbs, '[]') FROM cameras ORDER BY rowid ASC")
-        rows = cur.fetchall()
     conn.close()
 
     cams = {}
@@ -1709,7 +1692,7 @@ class FaceTrackerEngine:
     def __init__(self):
         init_db()
         self.running = True
-        self.active_camera = 'staff' if 'staff' in CAMERA_SOURCES else 'main'
+        self.active_camera = 'staff' if 'staff' in CAMERA_SOURCES else next(iter(CAMERA_SOURCES.keys()), None)
         self.alert_queues = []
         self.recent_transits = collections.deque(maxlen=50)
         self._fallback_lock = threading.Condition()
@@ -7589,16 +7572,12 @@ class FaceTrackerEngine:
         except Exception as e:
             print(f"Error removing {camera_id} from MediaMTX:", e)
 
-        # Dynamically remove from MediaMTX WebRTC engine
-        try:
-            remove_camera_from_mediamtx(camera_id)
-        except Exception as e:
-            print(f"Error removing {camera_id} from MediaMTX:", e)
-
         if self.active_camera == camera_id:
             next_cam = next(iter(CAMERA_SOURCES.keys()), None)
             if next_cam:
                 self.switch_camera(next_cam)
+            else:
+                self.active_camera = None
 
         return True, "Camera removed successfully"
 

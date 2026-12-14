@@ -244,46 +244,27 @@ function CameraFormModal({
           )}
 
           <div style={{ display: 'flex', justifyContent: isEdit ? 'space-between' : 'flex-end', alignItems: 'center', gap: '10px' }}>
-            {isEdit && (() => {
-              const entryCams = cameras.filter((c) => c.role === 'entry');
-              const currentCam = cameras.find((c) => c.id === selectedId);
-              const isSoleEntry = currentCam?.role === 'entry' && entryCams.length <= 1;
-              if (cameras.length <= 1) {
-                return (
-                  <span style={{ fontSize: '11px', color: '#94a3b8', fontStyle: 'italic' }}>
-                    🔒 At least 1 camera required
-                  </span>
-                );
-              }
-              if (isSoleEntry) {
-                return (
-                  <span style={{ fontSize: '11px', color: '#b45309', fontStyle: 'italic' }}>
-                    🔒 At least 1 entry camera required
-                  </span>
-                );
-              }
-              return (
-                <button
-                  type="button"
-                  onClick={() => onDeleteCamera && onDeleteCamera(selectedId)}
-                  style={{
-                    padding: '8px 14px',
-                    borderRadius: '8px',
-                    backgroundColor: '#fee2e2',
-                    border: '1px solid #fecaca',
-                    color: '#dc2626',
-                    fontSize: '12px',
-                    fontWeight: '700',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '4px'
-                  }}
-                >
-                  🗑 Delete Camera
-                </button>
-              );
-            })()}
+            {isEdit && selectedId && (
+              <button
+                type="button"
+                onClick={() => onDeleteCamera && onDeleteCamera(selectedId)}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: '8px',
+                  backgroundColor: '#fee2e2',
+                  border: '1px solid #fecaca',
+                  color: '#dc2626',
+                  fontSize: '12px',
+                  fontWeight: '700',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px'
+                }}
+              >
+                🗑 Delete Camera
+              </button>
+            )}
 
             <div style={{ display: 'flex', gap: '10px' }}>
               <button
@@ -375,7 +356,7 @@ export default function LiveHudFeed({
   const [feedNotification, setFeedNotification] = useState(null);
 
   const isSlotPaused = (slotKey) => allPaused || Boolean(pausedSlots[slotKey]);
-  const isEverythingPaused = currentViewMode === 'split'
+  const isEverythingPaused = currentViewMode === 'grid'
     ? (isSlotPaused('slot1') && isSlotPaused('slot2'))
     : isSlotPaused('focus');
 
@@ -609,15 +590,6 @@ export default function LiveHudFeed({
 
   const handleDeleteCamera = async (camId) => {
     const camObj = cameras.find((c) => c.id === camId);
-    const entryCameras = cameras.filter((c) => c.role === 'entry');
-    if (camObj?.role === 'entry' && entryCameras.length <= 1) {
-      alert("Cannot remove camera: At least one camera with 'entry' role must remain active in the system.");
-      return;
-    }
-    if (cameras.length <= 1) {
-      alert('At least one camera must remain active. Cannot delete the only remaining camera checkpoint.');
-      return;
-    }
     const camName = camObj?.name || camId;
     if (window.confirm(`Are you sure you want to remove camera checkpoint "${camName}"?`)) {
       if (onRemoveCamera) {
@@ -829,21 +801,22 @@ export default function LiveHudFeed({
           {/* Edit Camera Button */}
           <button
             type="button"
+            disabled={!cameras || cameras.length === 0}
             onClick={() => {
               const activeId = currentViewMode === 'focus' ? activeCamera : slot1Camera;
               const targetCam = cameras.find((c) => c.id === activeId) || cameras[0];
-              handleOpenEditModal(targetCam);
+              if (targetCam) handleOpenEditModal(targetCam);
             }}
             title="Edit camera settings or RTSP URL"
             style={{
               padding: '6px 12px',
               borderRadius: '8px',
-              backgroundColor: '#0f766e',
+              backgroundColor: (!cameras || cameras.length === 0) ? '#94a3b8' : '#0f766e',
               color: '#ffffff',
               fontSize: '12px',
               fontWeight: '700',
               border: 'none',
-              cursor: 'pointer',
+              cursor: (!cameras || cameras.length === 0) ? 'not-allowed' : 'pointer',
               display: 'flex',
               alignItems: 'center',
               gap: '5px',
@@ -1209,31 +1182,24 @@ export default function LiveHudFeed({
                 >
                   ✏️ Edit
                 </button>
-                {(() => {
-                  const entryCams = cameras.filter((c) => c.role === 'entry');
-                  const isSoleEntry = slot1Obj?.role === 'entry' && entryCams.length <= 1;
-                  if (cameras.length > 1 && !isSoleEntry) {
-                    return (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteCamera(slot1Camera)}
-                        title="Remove Camera"
-                        style={{
-                          backgroundColor: 'rgba(239, 68, 68, 0.15)',
-                          border: '1px solid rgba(239, 68, 68, 0.3)',
-                          borderRadius: '4px',
-                          color: '#ef4444',
-                          cursor: 'pointer',
-                          fontSize: '11px',
-                          padding: '2px 6px'
-                        }}
-                      >
-                        🗑
-                      </button>
-                    );
-                  }
-                  return null;
-                })()}
+                {slot1Camera && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteCamera(slot1Camera)}
+                    title="Remove Camera"
+                    style={{
+                      backgroundColor: 'rgba(239, 68, 68, 0.15)',
+                      border: '1px solid rgba(239, 68, 68, 0.3)',
+                      borderRadius: '4px',
+                      color: '#ef4444',
+                      cursor: 'pointer',
+                      fontSize: '11px',
+                      padding: '2px 6px'
+                    }}
+                  >
+                    🗑
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1437,31 +1403,24 @@ export default function LiveHudFeed({
                 >
                   ✏️ Edit
                 </button>
-                {(() => {
-                  const entryCams = cameras.filter((c) => c.role === 'entry');
-                  const isSoleEntry = slot2Obj?.role === 'entry' && entryCams.length <= 1;
-                  if (cameras.length > 1 && !isSoleEntry) {
-                    return (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteCamera(slot2Camera)}
-                        title="Remove Camera"
-                        style={{
-                          backgroundColor: 'rgba(239, 68, 68, 0.15)',
-                          border: '1px solid rgba(239, 68, 68, 0.3)',
-                          borderRadius: '4px',
-                          color: '#ef4444',
-                          cursor: 'pointer',
-                          fontSize: '11px',
-                          padding: '2px 6px'
-                        }}
-                      >
-                        🗑
-                      </button>
-                    );
-                  }
-                  return null;
-                })()}
+                {slot2Camera && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteCamera(slot2Camera)}
+                    title="Remove Camera"
+                    style={{
+                      backgroundColor: 'rgba(239, 68, 68, 0.15)',
+                      border: '1px solid rgba(239, 68, 68, 0.3)',
+                      borderRadius: '4px',
+                      color: '#ef4444',
+                      cursor: 'pointer',
+                      fontSize: '11px',
+                      padding: '2px 6px'
+                    }}
+                  >
+                    🗑
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1670,35 +1629,28 @@ export default function LiveHudFeed({
               >
                 ✏️ Edit Camera
               </button>
-              {(() => {
-                const entryCams = cameras.filter((c) => c.role === 'entry');
-                const isSoleEntry = focusCamObj?.role === 'entry' && entryCams.length <= 1;
-                if (cameras.length > 1 && !isSoleEntry) {
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteCamera(activeCamera)}
-                      title="Remove Camera"
-                      style={{
-                        backgroundColor: 'rgba(239, 68, 68, 0.15)',
-                        border: '1px solid rgba(239, 68, 68, 0.3)',
-                        borderRadius: '6px',
-                        color: '#ef4444',
-                        cursor: 'pointer',
-                        fontSize: '11px',
-                        fontWeight: '700',
-                        padding: '4px 8px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '4px'
-                      }}
-                    >
-                      🗑 Remove Camera
-                    </button>
-                  );
-                }
-                return null;
-              })()}
+              {activeCamera && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteCamera(activeCamera)}
+                  title="Remove Camera"
+                  style={{
+                    backgroundColor: 'rgba(239, 68, 68, 0.15)',
+                    border: '1px solid rgba(239, 68, 68, 0.3)',
+                    borderRadius: '6px',
+                    color: '#ef4444',
+                    cursor: 'pointer',
+                    fontSize: '11px',
+                    fontWeight: '700',
+                    padding: '4px 8px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px'
+                  }}
+                >
+                  🗑 Remove Camera
+                </button>
+              )}
             </div>
           </div>
 
@@ -1983,43 +1935,23 @@ export default function LiveHudFeed({
                           ✏️ Edit
                         </button>
 
-                        {(() => {
-                          const entryCams = cameras.filter((cam) => cam.role === 'entry');
-                          const isSoleEntry = c.role === 'entry' && entryCams.length <= 1;
-                          if (cameras.length <= 1) {
-                            return (
-                              <span style={{ width: '28px', textAlign: 'center', fontSize: '12px', color: '#94a3b8' }} title="At least one camera required">
-                                🔒
-                              </span>
-                            );
-                          }
-                          if (isSoleEntry) {
-                            return (
-                              <span style={{ width: '28px', textAlign: 'center', fontSize: '12px', color: '#b45309' }} title="At least one Entry role camera is required and cannot be deleted">
-                                🔒
-                              </span>
-                            );
-                          }
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCamera(c.id)}
-                              title={`Remove camera ${c.name}`}
-                              style={{
-                                padding: '5px 10px',
-                                borderRadius: '6px',
-                                backgroundColor: '#fee2e2',
-                                border: '1px solid #fecaca',
-                                color: '#dc2626',
-                                fontSize: '11px',
-                                fontWeight: '700',
-                                cursor: 'pointer'
-                              }}
-                            >
-                              🗑
-                            </button>
-                          );
-                        })()}
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCamera(c.id)}
+                          title={`Remove camera ${c.name}`}
+                          style={{
+                            padding: '5px 10px',
+                            borderRadius: '6px',
+                            backgroundColor: '#fee2e2',
+                            border: '1px solid #fecaca',
+                            color: '#dc2626',
+                            fontSize: '11px',
+                            fontWeight: '700',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          🗑
+                        </button>
                       </div>
                     </div>
                   );
