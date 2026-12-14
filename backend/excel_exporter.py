@@ -117,7 +117,7 @@ def export_attendance_ledger_excel(records, summary, date_str, org_id="bellwethe
             r.get('check_in_display') or '—',
             r.get('arrival_audit') or ('Early' if early_flag else ('On Time' if status != 'Absent' else '—')),
             r.get('check_out_display') or '—',
-            r.get('late_night_exit_str') or ('Yes' if late_night else 'No'),
+            r.get('late_night_exit_str') or ('Yes' if late_night else (r.get('night_activity_label') if r.get('has_night_activity') else 'No')),
             r.get('working_str', '0h 00m'),
             r.get('break_str', '0h 00m'),
             r.get('shift_span_str', '0h 00m'),

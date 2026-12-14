@@ -547,7 +547,8 @@ export default function EmployeeRegistry({
       absent: 'Absent',
       early: 'Early In',
       late_in: 'Late In',
-      late_exit: 'Late Night'
+      late_exit: 'Late Night',
+      night_activity: '12 AM - 6 AM'
     };
     const activeTabLabel = statusLabels[ledgerStatusFilter] || ledgerStatusFilter;
     const selectedArr = Array.from(ledgerSelectedIds);
@@ -716,6 +717,7 @@ export default function EmployeeRegistry({
       if (ledgerStatusFilter === 'early' && !e.is_early_checkin) return false;
       if (ledgerStatusFilter === 'late_in' && !e.is_late_arrival) return false;
       if (ledgerStatusFilter === 'late_exit' && !e.is_late_night_exit) return false;
+      if (ledgerStatusFilter === 'night_activity' && !e.has_night_activity) return false;
       if (ledgerSearch.trim()) {
         const q = ledgerSearch.toLowerCase();
         const id = (e.employee_id || e.id || '').toLowerCase();
@@ -2964,11 +2966,13 @@ export default function EmployeeRegistry({
                   ['on_duty', `🟢 On Duty (${ledgerData?.counts?.on_duty ?? ledgerData?.summary?.on_duty_count ?? 0})`],
                   ['checked_out', `✓ Checked Out (${ledgerData?.counts?.checked_out ?? ledgerData?.summary?.checked_out_count ?? 0})`],
                   ['absent', `⚪ Absent (${ledgerData?.counts?.absent ?? ledgerData?.summary?.absent_count ?? 0})`],
-                  ...(!isShiftlessOrg ? [
+                  ...(isShiftlessOrg ? [
+                    ['night_activity', `🌙 12 AM – 6 AM (${ledgerData?.counts?.night_activity ?? ledgerData?.summary?.night_activity_count ?? 0})`]
+                  ] : [
                     ['early', `⚡ Early In (${ledgerData?.counts?.early ?? ledgerData?.summary?.early_checkin_count ?? 0})`],
                     ['late_in', `⚠️ Late In (${ledgerData?.counts?.late_in ?? ledgerData?.summary?.late_arrivals_count ?? 0})`],
                     ['late_exit', `🌙 Late Night (${ledgerData?.counts?.late_exit ?? ledgerData?.summary?.late_night_exit_count ?? 0})`]
-                  ] : [])
+                  ])
                 ].map(([sid, slabel]) => (
                   <button
                     key={sid}
@@ -3099,7 +3103,7 @@ export default function EmployeeRegistry({
                 <span>
                   {ledgerExporting
                     ? 'Exporting...'
-                    : `Export Excel (${({ all: 'All', enrolled: 'Enrolled', auto: 'Auto ID', on_duty: 'On Duty', checked_out: 'Checked Out', absent: 'Absent', early: 'Early In', late_in: 'Late In', late_exit: 'Late Night' }[ledgerStatusFilter] || ledgerStatusFilter)})`}
+                    : `Export Excel (${({ all: 'All', enrolled: 'Enrolled', auto: 'Auto ID', on_duty: 'On Duty', checked_out: 'Checked Out', absent: 'Absent', early: 'Early In', late_in: 'Late In', late_exit: 'Late Night', night_activity: '12 AM - 6 AM' }[ledgerStatusFilter] || ledgerStatusFilter)})`}
                 </span>
               </button>
 
@@ -3411,6 +3415,24 @@ export default function EmployeeRegistry({
                                 border: '1px solid #fed7aa'
                               }} title={`Late arrival past shift start: ${emp.late_duration_str || `${emp.late_minutes}m`}`}>
                                 ⚠️ Late (+{emp.late_duration_str || `${emp.late_minutes}m`})
+                              </span>
+                            </div>
+                          )}
+                          {isShiftlessOrg && emp.has_night_activity && (
+                            <div style={{ marginTop: '2px' }}>
+                              <span style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '3px',
+                                padding: '1px 6px',
+                                borderRadius: '4px',
+                                backgroundColor: '#eef2ff',
+                                color: '#3730a3',
+                                fontSize: '9px',
+                                fontWeight: '800',
+                                border: '1px solid #c7d2fe'
+                              }} title={`12 AM – 6 AM activity on ${emp.night_activity_camera || 'camera'}: ${emp.night_activity_label}`}>
+                                🌙 12–6 AM: {emp.night_activity_label}
                               </span>
                             </div>
                           )}

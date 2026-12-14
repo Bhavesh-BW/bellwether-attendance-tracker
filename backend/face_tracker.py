@@ -5741,7 +5741,9 @@ class FaceTrackerEngine:
                 'shiftless_mode': is_shiftless,
                 'is_early_checkin': False, 'early_minutes': 0, 'early_duration_str': '0m',
                 'is_late_arrival': False, 'late_minutes': 0, 'late_duration_str': '0m',
-                'arrival_audit': '—', 'is_late_night_exit': False, 'late_exit_time_str': '—'
+                'arrival_audit': '—', 'is_late_night_exit': False, 'late_exit_time_str': '—',
+                'has_night_activity': False, 'night_activity_time_str': '—', 'night_activity_type': '',
+                'night_activity_camera': '', 'night_activity_label': '—', 'night_activity_count': 0
             }
         if not date_str:
             date_str = get_ist_date_str()
@@ -5783,6 +5785,8 @@ class FaceTrackerEngine:
                 'is_early_checkin': False, 'early_minutes': 0, 'early_duration_str': '0m',
                 'is_late_arrival': False, 'late_minutes': 0, 'late_duration_str': '0m',
                 'arrival_audit': '—', 'is_late_night_exit': False, 'late_exit_time_str': '—',
+                'has_night_activity': False, 'night_activity_time_str': '—', 'night_activity_type': '',
+                'night_activity_camera': '', 'night_activity_label': '—', 'night_activity_count': 0,
                 'shiftless_mode': is_shiftless
             }
 
@@ -5812,6 +5816,7 @@ class FaceTrackerEngine:
         out_count = 0
         breaks_list = []
         detailed_breaks = []
+        night_events = []
 
         entry_cams = set(cid for cid, c in CAMERA_SOURCES.items() if c.get('role') == 'entry')
         entry_cams.update(['staff', 'main', 'manual_entry'])
@@ -5830,6 +5835,10 @@ class FaceTrackerEngine:
                 dt = datetime.fromisoformat(ts_str).replace(tzinfo=None)
             except Exception:
                 continue
+
+            if 0 <= dt.hour < 6:
+                ev_type = 'IN' if is_entry else ('OUT' if is_exit else 'SIGHTING')
+                night_events.append((dt, ev_type, cname))
 
             if is_entry:
                 in_count += 1
@@ -6068,6 +6077,37 @@ class FaceTrackerEngine:
                 b['is_late_night_exit'] = False
                 b['late_night_exit_str'] = "—"
 
+        # Compute 12:00 AM - 06:00 AM (pre-6 AM) activity summary for 24h open-day auditing
+        if in_t:
+            try:
+                _cin_n = datetime.fromisoformat(in_t).replace(tzinfo=None)
+                if 0 <= _cin_n.hour < 6 and not any(ev[1] == 'IN' for ev in night_events):
+                    night_events.append((_cin_n, 'IN', in_cam_name or ('Manual Override (Admin)' if is_in_manual else 'Entry')))
+            except Exception:
+                pass
+        if out_t:
+            try:
+                _cout_n = datetime.fromisoformat(out_t).replace(tzinfo=None)
+                if 0 <= _cout_n.hour < 6 and not any(ev[1] == 'OUT' for ev in night_events):
+                    night_events.append((_cout_n, 'OUT', out_cam_name or ('Manual Override (Admin)' if is_out_manual else 'Exit')))
+            except Exception:
+                pass
+        night_events.sort(key=lambda x: x[0])
+        has_night_activity = len(night_events) > 0
+        if has_night_activity:
+            _n_dt, _n_type, _n_cam = night_events[0]
+            night_activity_time_str = _n_dt.strftime("%I:%M %p")
+            night_activity_type = _n_type
+            night_activity_camera = _n_cam
+            night_activity_label = f"{night_activity_time_str} ({_n_type})"
+            night_activity_count = len(night_events)
+        else:
+            night_activity_time_str = '—'
+            night_activity_type = ''
+            night_activity_camera = ''
+            night_activity_label = '—'
+            night_activity_count = 0
+
         ongoing_label = 'Active (Inside)' if is_shiftless else 'Shift Ongoing'
         ongoing_cam_label = 'Active Inside Premises' if is_shiftless else 'Shift Ongoing'
 
@@ -6111,7 +6151,13 @@ class FaceTrackerEngine:
             'late_duration_str': late_dur_str,
             'arrival_audit': arrival_audit,
             'is_late_night_exit': is_late_night_exit,
-            'late_exit_time_str': late_exit_time_str
+            'late_exit_time_str': late_exit_time_str,
+            'has_night_activity': has_night_activity,
+            'night_activity_time_str': night_activity_time_str,
+            'night_activity_type': night_activity_type,
+            'night_activity_camera': night_activity_camera,
+            'night_activity_label': night_activity_label,
+            'night_activity_count': night_activity_count
         }
 
     def get_employee_30d_stats(self, employee_id: str):
@@ -6653,6 +6699,8 @@ class FaceTrackerEngine:
                 continue
             if st_f == 'late_exit' and not rec.get('is_late_night_exit'):
                 continue
+            if st_f == 'night_activity' and not rec.get('has_night_activity'):
+                continue
             if dp_f != 'all' and (rec.get('department') or 'General Staff') != dp_f:
                 continue
             if q_f:
@@ -6875,7 +6923,9 @@ class FaceTrackerEngine:
                     'shiftless_mode': is_org_shiftless,
                     'is_early_checkin': False, 'early_minutes': 0, 'early_duration_str': '0m',
                     'is_late_arrival': False, 'late_minutes': 0, 'late_duration_str': '0m',
-                    'arrival_audit': '24h Open Day' if is_org_shiftless else '—', 'is_late_night_exit': False, 'late_exit_time_str': '—'
+                    'arrival_audit': '24h Open Day' if is_org_shiftless else '—', 'is_late_night_exit': False, 'late_exit_time_str': '—',
+                    'has_night_activity': False, 'night_activity_time_str': '—', 'night_activity_type': '',
+                    'night_activity_camera': '', 'night_activity_label': '—', 'night_activity_count': 0
                 }
             status = m['status']
             if status == 'Absent':
@@ -6970,7 +7020,13 @@ class FaceTrackerEngine:
                 'late_duration_str': m.get('late_duration_str', '0m'),
                 'arrival_audit': m.get('arrival_audit', 'On Time'),
                 'is_late_night_exit': m.get('is_late_night_exit', False),
-                'late_exit_time_str': m.get('late_exit_time_str', '—')
+                'late_exit_time_str': m.get('late_exit_time_str', '—'),
+                'has_night_activity': m.get('has_night_activity', False),
+                'night_activity_time_str': m.get('night_activity_time_str', '—'),
+                'night_activity_type': m.get('night_activity_type', ''),
+                'night_activity_camera': m.get('night_activity_camera', ''),
+                'night_activity_label': m.get('night_activity_label', '—'),
+                'night_activity_count': m.get('night_activity_count', 0)
             })
 
         # Multi-day absence aggregation across all dates in date_list
@@ -7059,6 +7115,7 @@ class FaceTrackerEngine:
         early_cnt = sum(1 for r in records if r.get('is_early_checkin'))
         late_in_cnt = sum(1 for r in records if r.get('is_late_arrival'))
         late_exit_cnt = sum(1 for r in records if r.get('is_late_night_exit'))
+        night_activity_cnt = sum(1 for r in records if r.get('has_night_activity'))
 
         summary = {
             'total_staff': len(rows),
@@ -7077,7 +7134,8 @@ class FaceTrackerEngine:
             'extended_absences_count': len(ext_only),
             'early_checkin_count': early_cnt,
             'late_night_exit_count': late_exit_cnt,
-            'late_arrivals_count': late_in_cnt
+            'late_arrivals_count': late_in_cnt,
+            'night_activity_count': night_activity_cnt
         }
 
         date_range_lbl = f"{date_list[0]} to {date_list[-1]}" if len(date_list) > 1 else primary_date
@@ -7143,6 +7201,7 @@ class FaceTrackerEngine:
                     'early': early_cnt,
                     'late_in': late_in_cnt,
                     'late_exit': late_exit_cnt,
+                    'night_activity': night_activity_cnt,
                 },
                 'departments': sorted({rec.get('department') or 'General Staff' for rec in records}),
                 'on_duty_employees': on_duty_employees,
