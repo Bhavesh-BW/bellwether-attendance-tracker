@@ -367,10 +367,41 @@ export default function LiveHudFeed({
   }, [cameras]);
 
   const [hudEnabled, setHudEnabled] = useState(false);
+  const [allPaused, setAllPaused] = useState(false);
+  const [pausedSlots, setPausedSlots] = useState({ slot1: false, slot2: false, focus: false });
   const [streamKey, setStreamKey] = useState(Date.now());
   const [quickBlacklistMode, setQuickBlacklistMode] = useState(false);
   const [clickEffect, setClickEffect] = useState(null);
   const [feedNotification, setFeedNotification] = useState(null);
+
+  const isSlotPaused = (slotKey) => allPaused || Boolean(pausedSlots[slotKey]);
+  const isEverythingPaused = currentViewMode === 'split'
+    ? (isSlotPaused('slot1') && isSlotPaused('slot2'))
+    : isSlotPaused('focus');
+
+  const togglePauseAll = () => {
+    if (isEverythingPaused) {
+      setAllPaused(false);
+      setPausedSlots({ slot1: false, slot2: false, focus: false });
+    } else {
+      setAllPaused(true);
+      setPausedSlots({ slot1: true, slot2: true, focus: true });
+    }
+  };
+
+  const toggleSlotPause = (slotKey) => {
+    if (isSlotPaused(slotKey)) {
+      setAllPaused(false);
+      setPausedSlots((prev) => ({ ...prev, [slotKey]: false }));
+    } else {
+      setPausedSlots((prev) => ({ ...prev, [slotKey]: true }));
+    }
+  };
+
+  const resumeSlot = (slotKey) => {
+    setAllPaused(false);
+    setPausedSlots((prev) => ({ ...prev, [slotKey]: false }));
+  };
 
   const showToast = (message, type = 'info') => {
     setFeedNotification({ message, type, id: Date.now() });
@@ -840,6 +871,28 @@ export default function LiveHudFeed({
             {hudEnabled ? 'HUD ON' : 'HUD OFF'}
           </button>
 
+          {/* Pause / Play All Streams Toggle */}
+          <button
+            type="button"
+            onClick={togglePauseAll}
+            title="Pause all live video streams to save server bandwidth (AI attendance keeps running 24/7)"
+            style={{
+              padding: '6px 12px',
+              borderRadius: '8px',
+              fontSize: '12px',
+              fontWeight: '700',
+              border: isEverythingPaused ? 'none' : '1px solid #cbd5e1',
+              cursor: 'pointer',
+              backgroundColor: isEverythingPaused ? '#0284c7' : '#f1f5f9',
+              color: isEverythingPaused ? '#ffffff' : '#334155',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px'
+            }}
+          >
+            {isEverythingPaused ? '▶ Play All Feeds' : '⏸ Pause All Feeds'}
+          </button>
+
           {/* Quick Blacklist Mode Toggle */}
           <button
             type="button"
@@ -1118,6 +1171,26 @@ export default function LiveHudFeed({
                 </span>
                 <button
                   type="button"
+                  onClick={() => toggleSlotPause('slot1')}
+                  title={isSlotPaused('slot1') ? "Resume live stream for Slot 1" : "Pause live stream for Slot 1 to save bandwidth"}
+                  style={{
+                    background: isSlotPaused('slot1') ? '#0284c7' : 'rgba(148, 163, 184, 0.16)',
+                    border: isSlotPaused('slot1') ? '1px solid #0284c7' : '1px solid rgba(148, 163, 184, 0.35)',
+                    color: isSlotPaused('slot1') ? '#ffffff' : '#e2e8f0',
+                    borderRadius: '4px',
+                    padding: '2px 7px',
+                    cursor: 'pointer',
+                    fontSize: '11px',
+                    fontWeight: '700',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '3px'
+                  }}
+                >
+                  {isSlotPaused('slot1') ? '▶ Play' : '⏸ Pause'}
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleOpenEditModal(slot1Obj)}
                   title="Edit Camera Details & RTSP URL"
                   style={{
@@ -1174,17 +1247,19 @@ export default function LiveHudFeed({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                cursor: quickBlacklistMode ? 'crosshair' : 'default',
+                cursor: quickBlacklistMode && !isSlotPaused('slot1') ? 'crosshair' : 'default',
                 userSelect: 'none'
               }}
-              onClick={(e) => handleFeedClick(e, slot1Camera)}
-              title={quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : ""}
+              onClick={(e) => !isSlotPaused('slot1') && handleFeedClick(e, slot1Camera)}
+              title={isSlotPaused('slot1') ? "Live stream paused" : (quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : "")}
             >
               <WebRTCPlayer
                 streamPath={slot1Obj?.webrtc_path || slot1Camera}
                 cameraObj={slot1Obj}
                 cameraId={slot1Camera}
                 hudEnabled={hudEnabled}
+                paused={isSlotPaused('slot1')}
+                onResume={() => resumeSlot('slot1')}
                 title={quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : ""}
               />
               {clickEffect && clickEffect.camId === slot1Camera && (
@@ -1324,6 +1399,26 @@ export default function LiveHudFeed({
                 </span>
                 <button
                   type="button"
+                  onClick={() => toggleSlotPause('slot2')}
+                  title={isSlotPaused('slot2') ? "Resume live stream for Slot 2" : "Pause live stream for Slot 2 to save bandwidth"}
+                  style={{
+                    background: isSlotPaused('slot2') ? '#0284c7' : 'rgba(148, 163, 184, 0.16)',
+                    border: isSlotPaused('slot2') ? '1px solid #0284c7' : '1px solid rgba(148, 163, 184, 0.35)',
+                    color: isSlotPaused('slot2') ? '#ffffff' : '#e2e8f0',
+                    borderRadius: '4px',
+                    padding: '2px 7px',
+                    cursor: 'pointer',
+                    fontSize: '11px',
+                    fontWeight: '700',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '3px'
+                  }}
+                >
+                  {isSlotPaused('slot2') ? '▶ Play' : '⏸ Pause'}
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleOpenEditModal(slot2Obj)}
                   title="Edit Camera Details & RTSP URL"
                   style={{
@@ -1380,17 +1475,19 @@ export default function LiveHudFeed({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                cursor: quickBlacklistMode ? 'crosshair' : 'default',
+                cursor: quickBlacklistMode && !isSlotPaused('slot2') ? 'crosshair' : 'default',
                 userSelect: 'none'
               }}
-              onClick={(e) => handleFeedClick(e, slot2Camera)}
-              title={quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : ""}
+              onClick={(e) => !isSlotPaused('slot2') && handleFeedClick(e, slot2Camera)}
+              title={isSlotPaused('slot2') ? "Live stream paused" : (quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : "")}
             >
               <WebRTCPlayer
                 streamPath={slot2Obj?.webrtc_path || slot2Camera}
                 cameraObj={slot2Obj}
                 cameraId={slot2Camera}
                 hudEnabled={hudEnabled}
+                paused={isSlotPaused('slot2')}
+                onResume={() => resumeSlot('slot2')}
                 title={quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : ""}
               />
               {clickEffect && clickEffect.camId === slot2Camera && (
@@ -1535,6 +1632,26 @@ export default function LiveHudFeed({
               </span>
               <button
                 type="button"
+                onClick={() => toggleSlotPause('focus')}
+                title={isSlotPaused('focus') ? "Resume live stream" : "Pause live stream to save bandwidth"}
+                style={{
+                  background: isSlotPaused('focus') ? '#0284c7' : 'rgba(148, 163, 184, 0.16)',
+                  border: isSlotPaused('focus') ? '1px solid #0284c7' : '1px solid rgba(148, 163, 184, 0.35)',
+                  color: isSlotPaused('focus') ? '#ffffff' : '#e2e8f0',
+                  borderRadius: '4px',
+                  padding: '3px 9px',
+                  cursor: 'pointer',
+                  fontSize: '11px',
+                  fontWeight: '700',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px'
+                }}
+              >
+                {isSlotPaused('focus') ? '▶ Play' : '⏸ Pause'}
+              </button>
+              <button
+                type="button"
                 onClick={() => handleOpenEditModal(focusCamObj)}
                 title="Edit Camera Details & RTSP URL"
                 style={{
@@ -1595,17 +1712,19 @@ export default function LiveHudFeed({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              cursor: quickBlacklistMode ? 'crosshair' : 'default',
+              cursor: quickBlacklistMode && !isSlotPaused('focus') ? 'crosshair' : 'default',
               userSelect: 'none'
             }}
-            onClick={(e) => handleFeedClick(e, activeCamera)}
-            title={quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : ""}
+            onClick={(e) => !isSlotPaused('focus') && handleFeedClick(e, activeCamera)}
+            title={isSlotPaused('focus') ? "Live stream paused" : (quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : "")}
           >
             <WebRTCPlayer
               streamPath={focusCamObj?.webrtc_path || activeCamera}
               cameraObj={focusCamObj}
               cameraId={activeCamera}
               hudEnabled={hudEnabled}
+              paused={isSlotPaused('focus')}
+              onResume={() => resumeSlot('focus')}
               title={quickBlacklistMode ? "Click directly on any face in the feed to toggle blacklist" : ""}
             />
             {clickEffect && clickEffect.camId === activeCamera && (

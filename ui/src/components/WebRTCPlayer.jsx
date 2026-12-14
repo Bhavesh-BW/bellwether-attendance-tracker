@@ -7,14 +7,23 @@ export default function WebRTCPlayer({
   cameraObj,
   cameraId,
   hudEnabled = false,
+  paused = false,
+  onResume = null,
   onClick,
   title = '',
   style = {}
 }) {
   const videoRef = useRef(null);
+  const imgRef = useRef(null);
   const readerRef = useRef(null);
-  const [status, setStatus] = useState(hudEnabled ? 'playing' : 'connecting'); // 'connecting' | 'playing' | 'fallback' | 'error'
+  const [status, setStatus] = useState(paused ? 'paused' : (hudEnabled ? 'playing' : 'connecting')); // 'connecting' | 'playing' | 'fallback' | 'error' | 'paused'
   const [errorMessage, setErrorMessage] = useState('');
+
+  const abortMjpeg = () => {
+    if (imgRef.current) {
+      try { imgRef.current.src = ''; } catch (_) {}
+    }
+  };
 
   // Resolve base camera ID for backend MJPEG endpoint
   const baseCamId = String(
@@ -25,6 +34,20 @@ export default function WebRTCPlayer({
   ).replace(/^live\//, '').replace(/_hud$/, '');
 
   useEffect(() => {
+    if (paused) {
+      if (readerRef.current) {
+        try { readerRef.current.close(); } catch (_) {}
+        readerRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+      abortMjpeg();
+      setStatus('paused');
+      setErrorMessage('');
+      return undefined;
+    }
+
     // When HUD is enabled, use synchronous frame-locked MJPEG directly from backend.
     // Frame and bounding box are baked into the same JPEG buffer: 0ms drift / 100% synchronized.
     if (hudEnabled) {
@@ -37,12 +60,14 @@ export default function WebRTCPlayer({
       }
       setStatus('playing');
       setErrorMessage('');
-      return;
+      return () => {
+        abortMjpeg();
+      };
     }
 
     // When HUD is OFF, use ultra-low latency direct clean camera WebRTC from MediaMTX
     const rawPath = streamPath || cameraObj?.webrtc_path || cameraObj?.id || baseCamId;
-    if (!rawPath) return;
+    if (!rawPath) return undefined;
 
     setStatus('connecting');
     setErrorMessage('');
@@ -89,8 +114,9 @@ export default function WebRTCPlayer({
       if (videoRef.current) {
         videoRef.current.srcObject = null;
       }
+      abortMjpeg();
     };
-  }, [streamPath, cameraObj?.id, cameraObj?.webrtc_path, baseCamId, hudEnabled]);
+  }, [streamPath, cameraObj?.id, cameraObj?.webrtc_path, baseCamId, hudEnabled, paused]);
 
   return (
     <div
@@ -109,14 +135,66 @@ export default function WebRTCPlayer({
         ...style
       }}
     >
+      {/* 0. Paused Mode */}
+      {paused && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            backgroundColor: '#070a13',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '8px',
+            padding: '20px',
+            textAlign: 'center',
+            color: '#94a3b8',
+            zIndex: 20
+          }}
+        >
+          <div style={{ fontSize: '28px' }}>⏸️</div>
+          <div style={{ fontSize: '13.5px', fontWeight: '800', color: '#f8fafc' }}>
+            Live Feed Paused
+          </div>
+          <div style={{ fontSize: '11.5px', color: '#94a3b8', maxWidth: '280px', lineHeight: 1.45 }}>
+            Video transfer stopped to save server bandwidth. Background AI face recognition continues 24/7.
+          </div>
+          {onResume && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onResume();
+              }}
+              style={{
+                marginTop: '4px',
+                padding: '6px 14px',
+                borderRadius: '8px',
+                border: 'none',
+                backgroundColor: '#0284c7',
+                color: '#ffffff',
+                fontSize: '12px',
+                fontWeight: '700',
+                cursor: 'pointer'
+              }}
+            >
+              ▶ Resume Feed
+            </button>
+          )}
+        </div>
+      )}
+
       {/* 1. HUD ON Mode: Synchronous Zero-Lag MJPEG Stream */}
-      {hudEnabled && (
+      {!paused && hudEnabled && (
         <img
+          ref={imgRef}
           key={`hud-${baseCamId}`}
           src={`/api/stream/feed?camera=${encodeURIComponent(baseCamId)}`}
           alt={title || baseCamId}
           onLoad={() => setStatus('playing')}
           onError={() => {
+            if (paused) return;
             setStatus('error');
             setErrorMessage('Unable to connect to live AI HUD feed');
           }}
@@ -131,7 +209,7 @@ export default function WebRTCPlayer({
       )}
 
       {/* 2. HUD OFF Mode: Ultra-Low Latency Direct Clean WebRTC Feed */}
-      {!hudEnabled && (
+      {!paused && !hudEnabled && (
         <video
           ref={videoRef}
           autoPlay
@@ -150,12 +228,14 @@ export default function WebRTCPlayer({
       )}
 
       {/* 3. Fallback MJPEG (if WebRTC is offline when HUD is OFF) */}
-      {!hudEnabled && status === 'fallback' && (
+      {!paused && !hudEnabled && status === 'fallback' && (
         <img
+          ref={imgRef}
           key={`fallback-${baseCamId}`}
           src={`/api/stream/feed?camera=${encodeURIComponent(baseCamId)}`}
           alt={title || baseCamId}
           onError={() => {
+            if (paused) return;
             setStatus('error');
             setErrorMessage('Camera feed offline');
           }}

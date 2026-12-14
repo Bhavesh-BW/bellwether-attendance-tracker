@@ -707,6 +707,7 @@ class CameraStreamPipeline:
         self.latest_annotated = None
         self.latest_jpeg = None
         self._last_mjpeg_ts = 0.0
+        self.mjpeg_clients = 0
         self.sequence = 0
         self._frame_seq = 0
         self.fps = 0.0
@@ -1206,7 +1207,7 @@ class CameraStreamPipeline:
         # Fast unblocked path when camera signal is offline
         if not is_rtsp:
             now_pub = time.monotonic()
-            need_jpeg = (now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0
+            need_jpeg = (getattr(self, 'mjpeg_clients', 0) > 0) or ((now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 2.0)
             jpeg_bytes = None
             if need_jpeg:
                 ok, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 68])
@@ -1240,7 +1241,7 @@ class CameraStreamPipeline:
             faces = getattr(self, '_cached_faces', [])
 
         now_pub = time.monotonic()
-        need_mjpeg = (now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0
+        need_mjpeg = (getattr(self, 'mjpeg_clients', 0) > 0) or ((now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 2.0)
         need_hud = need_mjpeg or (os.environ.get('ENABLE_MEDIAMTX_HUD_PUSH', '0') == '1') or (self.latest_annotated is None)
         annotated = frame.copy() if need_hud else None
 
@@ -10561,6 +10562,7 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
                 c_copy['is_connected'] = pipe.is_rtsp_connected if pipe else False
                 c_copy['fps'] = pipe.fps if pipe else 0.0
                 c_copy['error_msg'] = pipe.error_msg if pipe else None
+                c_copy['mjpeg_viewers'] = getattr(pipe, 'mjpeg_clients', 0) if pipe else 0
                 rtsp_url = c.get('rtsp', '')
                 if '/live/' in rtsp_url:
                     webrtc_path = 'live/' + rtsp_url.split('/live/')[1].split('?')[0].strip('/')
@@ -10703,8 +10705,8 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {'error': f'Camera {cam_id} not found'})
 
             # Disable TCP buffering latency and set non-blocking transmission
+            import socket
             try:
-                import socket
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.connection.settimeout(3.0)
             except Exception:
@@ -10720,19 +10722,35 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
 
             seq = -1
             last_send_ts = 0.0
+            with pipe.lock:
+                pipe.mjpeg_clients += 1
             try:
                 while tracker.running and pipe.running:
+                    frame_bytes = None
                     with pipe.lock:
-                        pipe._last_mjpeg_ts = time.monotonic()
-                        pipe.lock.wait_for(lambda: pipe.sequence != seq and pipe.latest_jpeg is not None, timeout=0.5)
-                        if pipe.latest_jpeg is None or pipe.sequence == seq:
-                            continue
-                        now = time.monotonic()
-                        # Smooth pacing guard: prevent bursting faster than 30 FPS (33ms) over TCP
-                        if last_send_ts and (now - last_send_ts) < 0.033:
-                            continue
-                        seq = pipe.sequence
-                        frame_bytes = pipe.latest_jpeg
+                        pipe.lock.wait_for(
+                            lambda: (not tracker.running) or (not pipe.running) or (pipe.sequence != seq and pipe.latest_jpeg is not None),
+                            timeout=0.5,
+                        )
+                        if tracker.running and pipe.running and pipe.latest_jpeg is not None and pipe.sequence != seq:
+                            now = time.monotonic()
+                            # Smooth pacing guard: prevent bursting faster than 30 FPS (33ms) over TCP
+                            if not (last_send_ts and (now - last_send_ts) < 0.033):
+                                seq = pipe.sequence
+                                frame_bytes = pipe.latest_jpeg
+
+                    # Detect client disconnect immediately even if RTSP stream is idle/offline
+                    try:
+                        rlist, _, _ = select.select([self.connection], [], [], 0)
+                        if rlist:
+                            peek = self.connection.recv(1, socket.MSG_PEEK)
+                            if not peek:
+                                break
+                    except Exception:
+                        break
+
+                    if frame_bytes is None:
+                        continue
 
                     header = (
                         b'--frame\r\n'
@@ -10746,6 +10764,9 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
                 return
             except Exception:
                 return
+            finally:
+                with pipe.lock:
+                    pipe.mjpeg_clients = max(0, pipe.mjpeg_clients - 1)
             return
 
         # Static React UI files fallback
