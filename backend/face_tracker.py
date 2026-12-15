@@ -1607,7 +1607,7 @@ class CameraStreamPipeline:
                 # High-speed hardware GPU encoding on server (GPU 1: RTX 5060 Ti, sub-2ms hardware encode)
                 encoder_cmd = [
                     "-c:v", "h264_nvenc",
-                    "-gpu", "1",
+                    "-gpu", str(int(os.environ.get('NVENC_GPU_ID', '1'))),
                     "-preset", "p1",
                     "-tune", "ull",
                     "-pix_fmt", "yuv420p",
