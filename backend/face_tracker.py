@@ -3385,7 +3385,13 @@ class FaceTrackerEngine:
                     j_dbs = tuple(_parse_face_dbs(job.get('face_dbs')))
                     for k_i in range(s_idx, e_idx):
                         ig, gc, _ = genders[k_i]
-                        query_meta[k_i] = (ig, gc, j_exit, j_org, j_dbs)
+                        s_k = flat_snaps[k_i]
+                        crisp_ok = (
+                            int(s_k.get('w', 0)) >= 60
+                            and float(s_k.get('det_score', 0.0)) >= 0.68
+                            and float(s_k.get('quality_score', 0.0)) >= 50.0
+                        )
+                        query_meta[k_i] = (ig, gc, j_exit, j_org, j_dbs, crisp_ok)
                     valid_k = [k_i for k_i in range(s_idx, e_idx) if embs[k_i] is not None]
                     if len(valid_k) >= 2:
                         anchor_k = max(
@@ -3410,7 +3416,13 @@ class FaceTrackerEngine:
                                 q_pos = len(search_embs)
                                 search_embs.append(fused_vec)
                                 ig_a, gc_a, age_a = genders[anchor_k]
-                                query_meta.append((ig_a, gc_a, j_exit, j_org, j_dbs))
+                                a_snap = flat_snaps[anchor_k]
+                                a_crisp_ok = (
+                                    int(a_snap.get('w', 0)) >= 60
+                                    and float(a_snap.get('det_score', 0.0)) >= 0.68
+                                    and float(a_snap.get('quality_score', 0.0)) >= 50.0
+                                )
+                                query_meta.append((ig_a, gc_a, j_exit, j_org, j_dbs, a_crisp_ok))
                                 fused_q_indices[job_i] = (q_pos, fused_vec, flat_snaps[anchor_k], (ig_a, gc_a, age_a), valid_k)
 
                 gallery_matches, full_sims_out = self.search_gallery_batch(
@@ -3444,20 +3456,31 @@ class FaceTrackerEngine:
                         m_bl, m_bl_sim = (None, 0.0) if self.watchlist_matrix is None else self.search_watchlist(emb, threshold=0.58)
                         mv, sim, p_idx = gallery_matches[k_i]
 
-                        # Secondary verification against anchor embeddings + clarity guard for borderline < 0.465
+                        # Secondary verification against anchor embeddings + clarity guard for borderline < 0.465 (or crisp high-margin rescue >= 0.405/0.415)
                         if mv is not None:
                             vis_embs = [ve for ve in mv.get('embeddings', [mv.get('embedding')]) if ve is not None]
                             if vis_embs:
                                 max_indiv = max(cosine_sim(emb, ve) for ve in vis_embs)
+                                rescue_floor = 0.415 if is_exit_camera else 0.405
+                                is_crisp_rescue_snap = (
+                                    mv.get('is_enrolled')
+                                    and (not mv.get('is_ignored'))
+                                    and int(snap.get('w', 0)) >= 60
+                                    and float(snap.get('det_score', 0.0)) >= 0.68
+                                    and float(snap.get('quality_score', 0.0)) >= 50.0
+                                    and sim >= rescue_floor
+                                )
                                 if mv.get('is_ignored'):
                                     min_crop_sim = 0.430
+                                elif is_crisp_rescue_snap and sim < (0.450 if is_exit_camera else 0.445):
+                                    min_crop_sim = rescue_floor
                                 elif mv.get('is_enrolled'):
                                     min_crop_sim = 0.445 if is_exit_camera else 0.435
                                 else:
                                     min_crop_sim = 0.52 if is_exit_camera else 0.50
                                 if max_indiv < min_crop_sim:
                                     mv, sim = None, 0.0
-                                elif mv.get('is_enrolled') and (not mv.get('is_ignored')) and max_indiv < 0.465:
+                                elif mv.get('is_enrolled') and (not mv.get('is_ignored')) and (not is_crisp_rescue_snap) and max_indiv < 0.465:
                                     if snap.get('det_score', 0) < 0.60 or snap.get('quality_score', 0) < 18.0:
                                         mv, sim = None, 0.0
 
@@ -3482,7 +3505,16 @@ class FaceTrackerEngine:
                         if fmv is not None and (best_match is None or fsim > best_sim):
                             f_embs = [ve for ve in fmv.get('embeddings', [fmv.get('embedding')]) if ve is not None]
                             max_f = max((cosine_sim(fused_vec, ve) for ve in f_embs), default=fsim)
-                            if max_f >= (0.430 if fmv.get('is_ignored') else 0.440):
+                            f_rescue_floor = 0.415 if is_exit_camera else 0.405
+                            f_crisp_rescue = (
+                                fmv.get('is_enrolled')
+                                and (not fmv.get('is_ignored'))
+                                and int(f_snap.get('w', 0)) >= 60
+                                and float(f_snap.get('det_score', 0.0)) >= 0.68
+                                and float(f_snap.get('quality_score', 0.0)) >= 50.0
+                            )
+                            min_fused_sim = 0.430 if fmv.get('is_ignored') else (f_rescue_floor if f_crisp_rescue else 0.440)
+                            if max_f >= min_fused_sim:
                                 m_bl_f, m_bl_f_sim = (None, 0.0) if self.watchlist_matrix is None else self.search_watchlist(fused_vec, threshold=0.58)
                                 best_match = fmv
                                 best_sim = fsim
@@ -3493,15 +3525,27 @@ class FaceTrackerEngine:
                                 if m_bl_f_sim >= 0.58:
                                     best_bl = m_bl_f
 
-                    # Multi-frame consensus for borderline matches (< 0.48): defer single noisy frame until >=2 snapshots or crisp frontal
+                    # Multi-frame consensus for borderline matches (< 0.48) and strict crispness/consensus for high-margin rescue (< 0.445/0.450)
                     if best_match is not None and (not best_match.get('is_ignored')) and (best_bl is None) and best_sim < 0.48:
                         n_valid_snaps = len(valid_k)
-                        crisp_single = (
-                            best_sim >= 0.465
-                            and best_snap is not None
-                            and best_snap.get('det_score', 0) >= 0.68
-                            and best_snap.get('quality_score', 0) >= 28.0
-                        )
+                        tier1_floor = 0.450 if is_exit_camera else 0.445
+                        if best_sim < tier1_floor:
+                            crisp_single = (
+                                bool(job.get('is_final'))
+                                and best_snap is not None
+                                and int(best_snap.get('w', 0)) >= 75
+                                and float(best_snap.get('det_score', 0)) >= 0.78
+                                and float(best_snap.get('quality_score', 0)) >= 100.0
+                            )
+                            agree_thr = 0.395
+                        else:
+                            crisp_single = (
+                                best_sim >= 0.465
+                                and best_snap is not None
+                                and best_snap.get('det_score', 0) >= 0.68
+                                and best_snap.get('quality_score', 0) >= 28.0
+                            )
+                            agree_thr = 0.415
                         if (not job.get('is_final')) and n_valid_snaps < 2:
                             best_match = None
                         elif n_valid_snaps >= 2:
@@ -3509,7 +3553,7 @@ class FaceTrackerEngine:
                             if m_embs:
                                 agreeing = sum(
                                     1 for k_i in valid_k
-                                    if max(cosine_sim(embs[k_i], ve) for ve in m_embs) >= 0.415
+                                    if max(cosine_sim(embs[k_i], ve) for ve in m_embs) >= agree_thr
                                 )
                                 if agreeing < 2 and not crisp_single:
                                     best_match = None
@@ -4839,7 +4883,8 @@ class FaceTrackerEngine:
         gender_conf: float = 0.0,
         is_exit: bool = False,
         org_id: str = None,
-        return_photo_idx: bool = False
+        return_photo_idx: bool = False,
+        allow_rescue: bool = False
     ):
         """Evaluate Top-K candidate similarities with enrolled-only priority and strict Top-1 vs Top-2 margins."""
         def _ret(vis_v, sim_v, p_v=0):
@@ -4922,6 +4967,36 @@ class FaceTrackerEngine:
                 enr_gap = 0.030
             if _passes_distinct_margin(best_enrolled_vis, best_enrolled_sim, min_gap=enr_gap, high_conf_bypass=0.60, enrolled_only=True):
                 return _ret(best_enrolled_vis, best_enrolled_sim, best_enrolled_pidx)
+            return _ret(None, 0.0, 0)
+
+        # High-margin crisp-face rescue (0.405-0.444 entry / 0.415-0.449 exit) when Top-1 beats #2 by >= 0.090
+        if allow_rescue:
+            rescue_floor = 0.415 if is_exit else 0.405
+            rescue_vis = None
+            rescue_sim = 0.0
+            rescue_pidx = 0
+            for pos in range(len(top_vals)):
+                sim = float(top_vals[pos])
+                if sim < rescue_floor:
+                    break
+                row_i = int(top_idxs[pos])
+                if row_i < 0 or row_i >= n_idx_list:
+                    continue
+                vis = idx_list[row_i]
+                if org_id and org_id != 'all' and not self.is_org_match(org_id, vis.get('org_id')):
+                    continue
+                if (not vis.get('is_enrolled')) or vis.get('is_ignored'):
+                    continue
+                cand_gender = vis.get('gender')
+                if query_gender and cand_gender and vis.get('gender_locked') and cand_gender != query_gender:
+                    continue
+                if sim > rescue_sim:
+                    rescue_vis = vis
+                    rescue_sim = sim
+                    rescue_pidx = int(photo_idxs[row_i]) if row_i < n_p_idxs else 0
+            if rescue_vis is not None:
+                if _passes_distinct_margin(rescue_vis, rescue_sim, min_gap=0.090, high_conf_bypass=0.60, enrolled_only=True):
+                    return _ret(rescue_vis, rescue_sim, rescue_pidx)
             return _ret(None, 0.0, 0)
 
         if EMPLOYEE_ONLY_MODE:
@@ -5152,12 +5227,14 @@ class FaceTrackerEngine:
                             continue
                         top_vals, top_idxs = tk
                         ig, gc, is_ex, org_i = meta_list[i][:4]
+                        allow_r = bool(meta_list[i][5]) if len(meta_list[i]) > 5 else False
                         matches[i] = self._match_from_topk(
                             top_vals, top_idxs, idx_l, photo_idxs=p_idxs,
                             threshold=threshold, recent_threshold=recent_threshold,
                             recent_seconds=recent_seconds, query_gender=ig,
                             gender_conf=gc, is_exit=is_ex, org_id=org_i,
-                            return_photo_idx=return_photo_idx
+                            return_photo_idx=return_photo_idx,
+                            allow_rescue=allow_r
                         )
                 elif len(buckets) > 1:
                     cold_embs = [embs[i] for i in cold_idxs]
@@ -5172,12 +5249,14 @@ class FaceTrackerEngine:
                             continue
                         m_vals, m_idxs, m_vis, m_pidxs = merged_tk
                         ig, gc, is_ex, org_i = meta_list[i][:4]
+                        allow_r = bool(meta_list[i][5]) if len(meta_list[i]) > 5 else False
                         matches[i] = self._match_from_topk(
                             m_vals, m_idxs, m_vis, photo_idxs=m_pidxs,
                             threshold=threshold, recent_threshold=recent_threshold,
                             recent_seconds=recent_seconds, query_gender=ig,
                             gender_conf=gc, is_exit=is_ex, org_id=org_i,
-                            return_photo_idx=return_photo_idx
+                            return_photo_idx=return_photo_idx,
+                            allow_rescue=allow_r
                         )
 
         return matches, full_sims_out
