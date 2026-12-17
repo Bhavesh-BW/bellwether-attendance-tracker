@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { resolveImgSrc } from '../utils/imgSrc';
 
 /**
  * DispatchAlertEmailModal - Dispatches rich alert emails via centralized AWS SES Microservice (Port 31040).
@@ -289,7 +290,7 @@ export default function DispatchAlertEmailModal({ isOpen, onClose, alertData }) 
                       👤 BIOMETRIC FACE ID
                     </div>
                     <img
-                      src={alertData.faceCrop.startsWith('data:') ? alertData.faceCrop : `data:image/jpeg;base64,${alertData.faceCrop}`}
+                      src={resolveImgSrc(alertData.faceCrop)}
                       alt="Biometric Face Crop"
                       style={{ height: '110px', width: '110px', objectFit: 'cover', borderRadius: '6px', border: '1px solid #cbd5e1', display: 'inline-block' }}
                     />
@@ -301,7 +302,7 @@ export default function DispatchAlertEmailModal({ isOpen, onClose, alertData }) 
                       🧍 FULL BODY & CLOTHING / TROUSER
                     </div>
                     <img
-                      src={(alertData.bodyCrop || alertData.photoB64).startsWith('data:') ? (alertData.bodyCrop || alertData.photoB64) : `data:image/jpeg;base64,${alertData.bodyCrop || alertData.photoB64}`}
+                      src={resolveImgSrc(alertData.bodyCrop || alertData.photoB64)}
                       alt="Full Body / Clothing Snapshot"
                       style={{ height: '110px', maxWidth: '100%', objectFit: 'contain', borderRadius: '6px', border: '1px solid #cbd5e1', display: 'inline-block' }}
                     />

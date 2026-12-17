@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { resolveImgSrc } from '../utils/imgSrc';
 
 export default function PassageLogTable({ visitors = [], alerts = [], onOpenJourney }) {
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'in_hospital' | 'checked_out' | 'multi'
@@ -209,7 +210,7 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
                         }}>
                           {item.photo_b64 ? (
                             <img
-                              src={item.photo_b64.startsWith('data:') ? item.photo_b64 : `data:image/jpeg;base64,${item.photo_b64}`}
+                              src={resolveImgSrc(item.photo_b64)}
                               alt={empName}
                               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                             />

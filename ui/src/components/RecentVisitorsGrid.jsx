@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { LoadingSpinner } from './LoadingSpinner';
+import { resolveImgSrc } from '../utils/imgSrc';
 
 const formatGridTime = (ts) => {
   if (!ts) return 'Just now';
@@ -490,7 +491,7 @@ export default function RecentVisitorsGrid({
                     }}>
                       {activePhoto ? (
                         <img
-                          src={activePhoto.startsWith('data:') ? activePhoto : `data:image/jpeg;base64,${activePhoto}`}
+                          src={resolveImgSrc(activePhoto)}
                           alt={empName}
                           style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                         />

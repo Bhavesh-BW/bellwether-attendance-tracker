@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { resolveImgSrc } from '../utils/imgSrc';
 
 const formatAlertTime = (ts) => {
   if (!ts) return 'Just now';
@@ -429,7 +430,7 @@ export default function BlacklistSecurityHub({ watchlist, alerts, onRemoveBlackl
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                         <div style={{ width: '36px', height: '36px', borderRadius: '8px', overflow: 'hidden', backgroundColor: '#e2e8f0', flexShrink: 0 }}>
                           {item.photo_b64 ? (
-                            <img src={item.photo_b64.startsWith('data:') ? item.photo_b64 : `data:image/jpeg;base64,${item.photo_b64}`} alt="Avatar" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                            <img src={resolveImgSrc(item.photo_b64)} alt="Avatar" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                           ) : (
                             <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '800', color: '#64748b' }}>
                               {(item.name || 'EM').slice(0, 2).toUpperCase()}

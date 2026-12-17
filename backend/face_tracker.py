@@ -1824,6 +1824,8 @@ class FaceTrackerEngine:
         self._capture_db_conn = None
         self._emp_photo_cache = collections.OrderedDict()
         self._emp_photo_cache_lock = threading.Lock()
+        self._emp_has_photo_cache = {}
+        self._photo_ver_by_id = {}
 
         # Background async DB worker
         self.db_queue = queue.Queue(maxsize=4000)
@@ -2897,11 +2899,74 @@ class FaceTrackerEngine:
                     pass
 
     def _evict_employee_photo_cache(self, employee_id: str):
-        """Invalidate cached base64 employee photo entry after enrollment or crop edits."""
+        """Invalidate cached base64 employee photo entry and bump photo version after edits."""
         if not employee_id:
             return
         with self._emp_photo_cache_lock:
             self._emp_photo_cache.pop(employee_id, None)
+            self._emp_has_photo_cache.pop(employee_id, None)
+            self._photo_ver_by_id[employee_id] = self._photo_ver_by_id.get(employee_id, 0) + 1
+
+    def _employee_photo_url(self, employee_id: str, idx: int = 0) -> str:
+        """Return cacheable HTTP URL for an enrolled/captured employee reference crop."""
+        q_id = urllib.parse.quote(str(employee_id), safe='')
+        ver = self._photo_ver_by_id.get(employee_id, 0)
+        return f"/api/employee-photo/{q_id}?idx={int(idx or 0)}" + (f"&v={ver}" if ver > 0 else "")
+
+    def _get_employee_has_photo_batch(self, employee_ids: list) -> dict:
+        """Fast boolean lookup of whether each employee has a stored photo (no large JPEG blob reads)."""
+        out = {}
+        missing = []
+        with self._emp_photo_cache_lock:
+            for eid in (employee_ids or []):
+                if not eid:
+                    continue
+                cached = self._emp_photo_cache.get(eid)
+                if cached is not None:
+                    out[eid] = bool(cached.get('photo_b64') or (cached.get('crops') or []))
+                elif eid in self._emp_has_photo_cache:
+                    out[eid] = self._emp_has_photo_cache[eid]
+                else:
+                    v_mem = self.unique_cache_by_id.get(eid)
+                    if v_mem and (v_mem.get('photo_b64') or (v_mem.get('crops') or [])):
+                        out[eid] = True
+                    else:
+                        missing.append(eid)
+        if missing:
+            by_db = {}
+            for eid in list(dict.fromkeys(missing)):
+                dbp = self._get_visitor_db_path(eid)
+                by_db.setdefault(dbp, []).append(eid)
+            for dbp, id_list in by_db.items():
+                if not os.path.exists(dbp):
+                    continue
+                conn = None
+                try:
+                    conn = sqlite3.connect(dbp, timeout=10.0)
+                    cur = conn.cursor()
+                    for start in range(0, len(id_list), 500):
+                        chunk = id_list[start:start + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        rows = cur.execute(
+                            f"SELECT id, CASE WHEN (photo_b64 IS NOT NULL AND photo_b64 != '') OR (crops_json IS NOT NULL AND crops_json != '' AND crops_json != '[]') THEN 1 ELSE 0 END FROM unique_visitors WHERE id IN ({ph})",
+                            chunk
+                        ).fetchall()
+                        for eid_r, has_flag in rows:
+                            out[eid_r] = bool(has_flag)
+                except Exception:
+                    pass
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            with self._emp_photo_cache_lock:
+                for eid in missing:
+                    val = bool(out.get(eid, False))
+                    out[eid] = val
+                    self._emp_has_photo_cache[eid] = val
+        return out
 
     def _parse_photo_and_crops_row(self, photo_b64: str, crops_json: str) -> dict:
         crops = []
@@ -2937,7 +3002,7 @@ class FaceTrackerEngine:
         with self._emp_photo_cache_lock:
             self._emp_photo_cache[employee_id] = res
             self._emp_photo_cache.move_to_end(employee_id)
-            while len(self._emp_photo_cache) > 256:
+            while len(self._emp_photo_cache) > 2048:
                 self._emp_photo_cache.popitem(last=False)
         return res
 
@@ -2990,7 +3055,7 @@ class FaceTrackerEngine:
                     if entry is not None:
                         self._emp_photo_cache[eid] = entry
                         self._emp_photo_cache.move_to_end(eid)
-                while len(self._emp_photo_cache) > 256:
+                while len(self._emp_photo_cache) > 2048:
                     self._emp_photo_cache.popitem(last=False)
         for eid in (employee_ids or []):
             if eid and eid not in out:
@@ -6911,18 +6976,14 @@ class FaceTrackerEngine:
             org_members.sort(key=lambda v: str(v.get('name') or ''))
             non_pag_photos = {}
             if not paginated:
-                large_tmp = len(org_members) > 500
-                want_ids = [
-                    v.get('id') for idx_m, v in enumerate(org_members)
-                    if v.get('id') and (not large_tmp or v.get('id') in active_emp_ids or idx_m < 250)
-                ]
+                want_ids = [v.get('id') for v in org_members if v.get('id')]
                 if want_ids:
-                    non_pag_photos = self._get_employee_photos_batch(want_ids)
+                    non_pag_photos = self._get_employee_has_photo_batch(want_ids)
             rows = []
             for v in org_members:
                 vid = v.get('id')
                 att_x = att_rows_map.get(vid)
-                p_row = None if paginated else (v.get('photo_b64') or non_pag_photos.get(vid, {}).get('photo_b64'))
+                p_row = None if paginated else (self._employee_photo_url(vid, 0) if non_pag_photos.get(vid) else None)
                 rows.append((
                     vid,
                     v.get('name'),
@@ -7269,23 +7330,22 @@ class FaceTrackerEngine:
             start_idx = (page_num - 1) * psize
             page_slice = [dict(rec) for rec in filtered_recs[start_idx:start_idx + psize]]
 
-            # Populate avatars for visible ledger rows and absence audit log rows in one batch
+            # Populate lightweight avatar URLs for visible ledger rows and absence audit log rows
             need_av_ids = [rec.get('employee_id') for rec in page_slice if rec.get('employee_id')]
             for b_rec in extended_absences_all:
                 b_eid = b_rec.get('employee_id')
                 if b_eid and not b_rec.get('photo_b64'):
                     need_av_ids.append(b_eid)
-            av_map = self._get_employee_photos_batch(list(dict.fromkeys(need_av_ids)))
+            has_av_map = self._get_employee_has_photo_batch(list(dict.fromkeys(need_av_ids)))
             for rec in page_slice:
                 eid = rec.get('employee_id')
-                av_info = av_map.get(eid) or {}
-                av = av_info.get('photo_b64') or None
-                rec['photo_b64'] = av
-                rec['crops'] = [av] if av else []
+                av_url = self._employee_photo_url(eid, 0) if (eid and has_av_map.get(eid)) else None
+                rec['photo_b64'] = av_url
+                rec['crops'] = [av_url] if av_url else []
             for b_rec in extended_absences_all:
                 if not b_rec.get('photo_b64'):
-                    av_info = av_map.get(b_rec.get('employee_id')) or {}
-                    b_rec['photo_b64'] = av_info.get('photo_b64') or None
+                    b_eid = b_rec.get('employee_id')
+                    b_rec['photo_b64'] = self._employee_photo_url(b_eid, 0) if (b_eid and has_av_map.get(b_eid)) else None
 
             out_employees = page_slice
             on_duty_employees = [
@@ -8127,7 +8187,8 @@ class FaceTrackerEngine:
         elif norm_today_st == 'IN_HOSPITAL':
             norm_today_st = 'IN HOSPITAL'
 
-        matched_photo_url_top = f"/api/employee-photo/{q_emp_id}?idx=0"
+        matched_photo_url_top = self._employee_photo_url(vis_row[0], 0) if crops_list else None
+        crop_urls = [self._employee_photo_url(vis_row[0], ci) for ci in range(len(crops_list))]
         return {
             'visitor_id': vis_row[0],
             'employee_id': vis_row[0],
@@ -8157,11 +8218,11 @@ class FaceTrackerEngine:
             'last_camera_name': last_cam_info.get('name', vis_row[5]),
             'is_blacklisted': bool(vis_row[7]),
             'matched_photo_url': matched_photo_url_top,
-            'photo_b64': emp_primary_photo or latest_cctv_crop,
-            'latest_torso_b64': latest_cctv_crop or latest_captured_body_url,
-            'torso_b64': latest_cctv_crop or latest_captured_body_url,
+            'photo_b64': (crop_urls[0] if crop_urls else latest_captured_body_url),
+            'latest_torso_b64': latest_captured_body_url or latest_cctv_crop,
+            'torso_b64': latest_captured_body_url or latest_cctv_crop,
             'latest_captured_body_url': latest_captured_body_url,
-            'crops': crops_list,
+            'crops': crop_urls,
             'today_in_count': today_in_count,
             'today_out_count': today_out_count,
             'today_total_movements': today_total_mov,
@@ -8525,8 +8586,8 @@ class FaceTrackerEngine:
         crops = json.loads(row[0]) if row[0] else ([row[1]] if row[1] else [])
         removed = False
 
-        # 1. Match by image base64 if provided
-        if crop_b64:
+        # 1. Match by image base64 if provided (skip URL placeholders like /api/employee-photo/...)
+        if crop_b64 and not str(crop_b64).strip().startswith(('/api/', 'http://', 'https://')):
             clean_target = crop_b64.split(',', 1)[-1].strip()
             for i, c in enumerate(crops):
                 if c and c.split(',', 1)[-1].strip() == clean_target:
@@ -8608,7 +8669,9 @@ class FaceTrackerEngine:
             if action == 'remove':
                 ok, msg = self.remove_visitor_crop(employee_id, crop_index=crop_index, crop_b64=crop_b64)
                 p_row = self._get_employee_photo_row(employee_id)
-                return True, {'crops': p_row.get('crops', []), 'photo_b64': p_row.get('photo_b64')}
+                n_c = len(p_row.get('crops') or [])
+                c_urls = [self._employee_photo_url(employee_id, ci) for ci in range(n_c)]
+                return True, {'crops': c_urls, 'photo_b64': (c_urls[0] if c_urls else None)}
 
             existing_crops = prof.get('crops')
             if existing_crops is None:
@@ -8685,7 +8748,8 @@ class FaceTrackerEngine:
             ], db_path=owner_db)
             self._evict_employee_photo_cache(employee_id)
             self.rebuild_gallery_index()
-            return True, {'crops': crops, 'photo_b64': new_primary}
+            c_urls = [self._employee_photo_url(employee_id, ci) for ci in range(len(crops))]
+            return True, {'crops': c_urls, 'photo_b64': (c_urls[0] if c_urls else None)}
 
     def delete_visitor(self, visitor_id: str):
         owner_db = self._get_visitor_db_path(visitor_id)
@@ -9409,13 +9473,20 @@ class FaceTrackerEngine:
             selected_vs = (blk_vs + rest_vs)[:limit]
 
         sel_ids = [v['id'] for v in selected_vs if v.get('id')]
-        photos_map = self._get_employee_photos_batch(sel_ids) if sel_ids else {}
+        if include_full_crops:
+            photos_map = self._get_employee_photos_batch(sel_ids) if sel_ids else {}
+        else:
+            has_photos_map = self._get_employee_has_photo_batch(sel_ids) if sel_ids else {}
         fetched_rows = []
         for v in selected_vs:
             vid = v['id']
-            p_info = photos_map.get(vid) or {}
-            p_b64 = v.get('photo_b64') or p_info.get('photo_b64') or ''
-            crops_val = v.get('crops') if v.get('crops') is not None else (p_info.get('crops') or [])
+            if include_full_crops:
+                p_info = photos_map.get(vid) or {}
+                p_b64 = v.get('photo_b64') or p_info.get('photo_b64') or ''
+                crops_val = v.get('crops') if v.get('crops') is not None else (p_info.get('crops') or [])
+            else:
+                p_b64 = self._employee_photo_url(vid, 0) if has_photos_map.get(vid) else ''
+                crops_val = [p_b64] if p_b64 else []
             crops_str = json.dumps(crops_val) if crops_val else None
             prev_cam = v.get('previous_camera')
             last_cam = v.get('last_camera')
@@ -9997,14 +10068,12 @@ class FaceTrackerEngine:
 
         items = []
         now_ist = get_ist_now()
-        photos_map = self._get_employee_photos_batch(slice_ids) if slice_ids else {}
+        has_photos_map = self._get_employee_has_photo_batch(slice_ids) if slice_ids else {}
 
         for v in page_slice:
             vis_id = v['id']
-            p_info = photos_map.get(vis_id) or {}
-            p_photo = v.get('photo_b64') or p_info.get('photo_b64')
-            raw_crops = v.get('crops') if v.get('crops') is not None else (p_info.get('crops') or ([p_photo] if p_photo else []))
-            crops = [p_photo] if p_photo else (raw_crops[:1] if raw_crops else [])
+            p_photo = self._employee_photo_url(vis_id, 0) if has_photos_map.get(vis_id) else None
+            crops = [p_photo] if p_photo else []
 
             s_hit = today_sight_map.get(vis_id)
             if s_hit:
@@ -10338,6 +10407,8 @@ class FaceTrackerEngine:
 # ── HTTP Server Request Handler ─────────────────────────────────────────────
 
 class FaceTrackerHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, format, *args):
         pass
 
@@ -10396,6 +10467,7 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Content-Length', '0')
         self.end_headers()
 
     def do_GET(self):
@@ -10710,10 +10782,11 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
 
         # SSE Stream for Instant Tactical Threat Alerts & Transit Events
         if path == '/api/alerts/events':
+            self.close_connection = True
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Connection', 'keep-alive')
+            self.send_header('Connection', 'close')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
 
@@ -10795,10 +10868,11 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             if not pipe:
                 return self.send_json(404, {'error': f'Camera {cam_id} not found'})
 
+            self.close_connection = True
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
-            self.send_header('Connection', 'keep-alive')
+            self.send_header('Connection', 'close')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
 
@@ -10839,11 +10913,13 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+            self.close_connection = True
             self.send_response(200)
             self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
             self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
             self.send_header('Pragma', 'no-cache')
             self.send_header('Expires', '0')
+            self.send_header('Connection', 'close')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
 
@@ -11241,7 +11317,9 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             ok, msg = tracker.remove_visitor_crop(visitor_id, crop_index=crop_index_int, crop_b64=crop_b64)
             if ok:
                 row_imgs = tracker._get_employee_photo_row(visitor_id)
-                return self.send_json(200, {'success': True, 'message': msg, 'crops': row_imgs.get('crops', []), 'photo_b64': row_imgs.get('photo_b64')})
+                n_c = len(row_imgs.get('crops') or [])
+                c_urls = [tracker._employee_photo_url(visitor_id, ci) for ci in range(n_c)]
+                return self.send_json(200, {'success': True, 'message': msg, 'crops': c_urls, 'photo_b64': (c_urls[0] if c_urls else None)})
             return self.send_json(400, {'error': msg})
 
         if path in ('/api/visitors/delete', '/api/employees/delete'):
@@ -11408,9 +11486,12 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             file_path = DIST_DIR / 'index.html'
 
         if not file_path.exists():
+            msg_nf = b"Static build not found. Run 'npm run build' in ui directory."
             self.send_response(404)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+            self.send_header('Content-Length', str(len(msg_nf)))
             self.end_headers()
-            self.wfile.write(b"Static build not found. Run 'npm run build' in ui directory.")
+            self.wfile.write(msg_nf)
             return
 
         ext = file_path.suffix.lower()
@@ -11430,6 +11511,7 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             self.wfile.write(content)
         except Exception:
             self.send_response(500)
+            self.send_header('Content-Length', '0')
             self.end_headers()
 
 
@@ -11442,6 +11524,8 @@ else:
 
 def run_server():
     server_address = (HOST, PORT)
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.allow_reuse_address = True
     httpd = ThreadingHTTPServer(server_address, FaceTrackerHandler)
     print(f"============================================================")
     print(f"  MULTI-ORG STAFF ATTENDANCE TRACKER — CAMERA RECOGNITION AI")

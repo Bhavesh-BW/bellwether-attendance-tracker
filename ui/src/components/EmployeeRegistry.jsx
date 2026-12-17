@@ -36,6 +36,7 @@ const processImageFile = (file) => {
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import DispatchAlertEmailModal from './DispatchAlertEmailModal';
 import { LoadingSpinner, LoadingOverlay } from './LoadingSpinner';
+import { resolveImgSrc } from '../utils/imgSrc';
 
 const DEPARTMENTS = [
   'General Staff', 'Management & Leadership', 'Operations', 'Engineering & Tech',
@@ -612,11 +613,18 @@ export default function EmployeeRegistry({
     return () => clearTimeout(timer);
   }, [fetchLedger, activeSection, activeOrgId, ledgerDate, ledgerPage, ledgerStatusFilter, ledgerDeptFilter, ledgerSearch, absentSubTab, absencePeriod, absenceCustomStart, absenceCustomEnd]);
 
-  // Silent background refresh when sightings update, keeping UI completely stable without flicker
+  // Throttled silent background refresh only when sightings actually advance (>= 15s cooldown)
+  const lastLedgerBgSyncRef = useRef(0);
+  const lastLedgerVisSigRef = useRef('');
   useEffect(() => {
-    if ((activeSection === 'ledger' || activeSection === 'absent') && ledgerDataRef.current) {
-      fetchLedger(true);
-    }
+    if ((activeSection !== 'ledger' && activeSection !== 'absent') || !ledgerDataRef.current) return;
+    const sig = visitors && visitors.length > 0 ? `${visitors[0]?.id || ''}|${visitors[0]?.last_seen || ''}|${visitors.length}` : '0';
+    if (sig === lastLedgerVisSigRef.current) return;
+    const now = Date.now();
+    if (now - lastLedgerBgSyncRef.current < 15000) return;
+    lastLedgerVisSigRef.current = sig;
+    lastLedgerBgSyncRef.current = now;
+    fetchLedger(true);
   }, [visitors, activeSection, fetchLedger]);
 
   const openSingleOverride = (emp, defaultAction = 'check_out') => {
@@ -1302,13 +1310,27 @@ export default function EmployeeRegistry({
   }, [activeOrgId]);
 
   // Fetch true org-wide paginated employees (no 250-record cap) for Employee Details & Auto-Enrolled tabs
+  const lastServerVisSyncRef = useRef(0);
+  const lastServerVisSigRef = useRef('');
   useEffect(() => {
     if (activeSection !== 'details' && activeSection !== 'auto_enroll') return;
     const reqId = ++serverReqRef.current;
     const controller = new AbortController();
     const orgParam = encodeURIComponent(activeOrgId || 'bellwether');
     const queryKey = `${orgParam}|${page}|${search}|${statusFilter}|${deptFilter}|${sortBy}|${activeSection}`;
+    const visSig = visitors && visitors.length > 0 ? `${visitors[0]?.id || ''}|${visitors[0]?.last_seen || ''}|${visitors.length}` : '0';
     const isQueryChange = prevServerQueryRef.current !== queryKey;
+    if (!isQueryChange) {
+      const now = Date.now();
+      if (visSig === lastServerVisSigRef.current || (now - lastServerVisSyncRef.current) < 15000) {
+        return;
+      }
+      lastServerVisSigRef.current = visSig;
+      lastServerVisSyncRef.current = now;
+    } else {
+      lastServerVisSigRef.current = visSig;
+      lastServerVisSyncRef.current = Date.now();
+    }
     prevServerQueryRef.current = queryKey;
     const delay = isQueryChange && search.trim() ? 160 : 0;
 
@@ -2474,7 +2496,7 @@ export default function EmployeeRegistry({
                             }}>
                               {thumb ? (
                                 <img
-                                  src={thumb.startsWith('data:') ? thumb : `data:image/jpeg;base64,${thumb}`}
+                                  src={resolveImgSrc(thumb)}
                                   alt={v.id}
                                   style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                                 />
@@ -3277,7 +3299,7 @@ export default function EmployeeRegistry({
                             }}>
                               {avatar ? (
                                 <img
-                                  src={avatar.startsWith('data:') ? avatar : `data:image/jpeg;base64,${avatar}`}
+                                  src={resolveImgSrc(avatar)}
                                   alt={emp.name}
                                   style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                                 />
@@ -4097,7 +4119,7 @@ export default function EmployeeRegistry({
                                 }}>
                                   {thumb ? (
                                     <img
-                                      src={thumb.startsWith('data:') ? thumb : `data:image/jpeg;base64,${thumb}`}
+                                      src={resolveImgSrc(thumb)}
                                       alt={v.id}
                                       style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                                     />
@@ -4646,7 +4668,7 @@ export default function EmployeeRegistry({
                               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                 {thumb ? (
                                   <img
-                                    src={thumb.startsWith('data:') ? thumb : `data:image/jpeg;base64,${thumb}`}
+                                    src={resolveImgSrc(thumb)}
                                     alt={item.name}
                                     style={{ width: '32px', height: '32px', borderRadius: '50%', objectFit: 'cover', border: '1px solid #e2e8f0' }}
                                   />
@@ -5048,7 +5070,7 @@ export default function EmployeeRegistry({
                             }}>
                               {thumb ? (
                                 <img
-                                  src={thumb.startsWith('data:') ? thumb : `data:image/jpeg;base64,${thumb}`}
+                                  src={resolveImgSrc(thumb)}
                                   alt={displayName}
                                   style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                                 />
@@ -5663,7 +5685,7 @@ export default function EmployeeRegistry({
                             }}>
                               {z.face_crop_b64 ? (
                                 <img
-                                  src={z.face_crop_b64.startsWith('data:') ? z.face_crop_b64 : `data:image/jpeg;base64,${z.face_crop_b64}`}
+                                  src={resolveImgSrc(z.face_crop_b64)}
                                   alt={z.employee_id}
                                   style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                                 />
@@ -5719,7 +5741,7 @@ export default function EmployeeRegistry({
                               boxShadow: isAlert ? '0 0 6px rgba(239, 68, 68, 0.4)' : 'none'
                             }}>
                               <img
-                                src={z.face_crop_b64.startsWith('data:') ? z.face_crop_b64 : `data:image/jpeg;base64,${z.face_crop_b64}`}
+                                src={resolveImgSrc(z.face_crop_b64)}
                                 alt="Breach Evidence"
                                 style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                               />
@@ -6706,9 +6728,7 @@ export default function EmployeeRegistry({
                 }}>
                   {editingEmployeeModal.photo_b64 || (editingEmployeeModal.crops && editingEmployeeModal.crops[0]) ? (
                     <img
-                      src={(editingEmployeeModal.photo_b64 || editingEmployeeModal.crops[0]).startsWith('data:')
-                        ? (editingEmployeeModal.photo_b64 || editingEmployeeModal.crops[0])
-                        : `data:image/jpeg;base64,${editingEmployeeModal.photo_b64 || editingEmployeeModal.crops[0]}`}
+                      src={resolveImgSrc(editingEmployeeModal.photo_b64 || editingEmployeeModal.crops[0])}
                       alt={editingEmployeeModal.id}
                       style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                     />
@@ -6852,7 +6872,7 @@ export default function EmployeeRegistry({
                           }}
                         >
                           <img
-                            src={c.startsWith('data:') ? c : `data:image/jpeg;base64,${c}`}
+                            src={resolveImgSrc(c)}
                             alt={`Angle ${idx + 1}`}
                             style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                           />

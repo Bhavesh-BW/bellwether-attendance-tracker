@@ -35,20 +35,9 @@ const processImageFile = (file) => {
 
 import React, { useEffect, useState, useMemo } from 'react';
 import { LoadingSpinner } from './LoadingSpinner';
+import { resolveImgSrc } from '../utils/imgSrc';
 
-const resolveImgSrc = (val) => {
-  if (!val || typeof val !== 'string') return '';
-  if (
-    val.startsWith('data:') ||
-    val.startsWith('/api/') ||
-    val.startsWith('http://') ||
-    val.startsWith('https://') ||
-    val.startsWith('blob:')
-  ) {
-    return val;
-  }
-  return `data:image/jpeg;base64,${val}`;
-};
+// Shared resolveImgSrc imported from ../utils/imgSrc
 
 const formatTimeIST = (ts) => {
   if (!ts) return 'N/A';
