@@ -7269,14 +7269,23 @@ class FaceTrackerEngine:
             start_idx = (page_num - 1) * psize
             page_slice = [dict(rec) for rec in filtered_recs[start_idx:start_idx + psize]]
 
-            # Populate avatars only for the visible rows in this page
-            av_map = self._get_employee_photos_batch([rec.get('employee_id') for rec in page_slice if rec.get('employee_id')])
+            # Populate avatars for visible ledger rows and absence audit log rows in one batch
+            need_av_ids = [rec.get('employee_id') for rec in page_slice if rec.get('employee_id')]
+            for b_rec in extended_absences_all:
+                b_eid = b_rec.get('employee_id')
+                if b_eid and not b_rec.get('photo_b64'):
+                    need_av_ids.append(b_eid)
+            av_map = self._get_employee_photos_batch(list(dict.fromkeys(need_av_ids)))
             for rec in page_slice:
                 eid = rec.get('employee_id')
                 av_info = av_map.get(eid) or {}
                 av = av_info.get('photo_b64') or None
                 rec['photo_b64'] = av
                 rec['crops'] = [av] if av else []
+            for b_rec in extended_absences_all:
+                if not b_rec.get('photo_b64'):
+                    av_info = av_map.get(b_rec.get('employee_id')) or {}
+                    b_rec['photo_b64'] = av_info.get('photo_b64') or None
 
             out_employees = page_slice
             on_duty_employees = [

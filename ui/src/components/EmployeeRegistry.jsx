@@ -4646,7 +4646,7 @@ export default function EmployeeRegistry({
                               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                 {thumb ? (
                                   <img
-                                    src={thumb}
+                                    src={thumb.startsWith('data:') ? thumb : `data:image/jpeg;base64,${thumb}`}
                                     alt={item.name}
                                     style={{ width: '32px', height: '32px', borderRadius: '50%', objectFit: 'cover', border: '1px solid #e2e8f0' }}
                                   />
