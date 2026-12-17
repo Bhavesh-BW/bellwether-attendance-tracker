@@ -2485,10 +2485,18 @@ class FaceTrackerEngine:
 
     def _score_capture_snapshot(self, face_crop: np.ndarray, face_coords: np.ndarray, det_score: float):
         """Stage-1 corridor capture scorer rejecting clipped glare, heavy blur, extreme pitch/yaw, and tiny thumbnails."""
-        if face_crop is None or face_crop.size == 0 or det_score < 0.50:
+        is_r50 = 'r50' in str(getattr(self, 'arcface_model_name', '')).lower()
+        min_det = 0.46 if is_r50 else 0.50
+        min_w, min_h = (26, 30) if is_r50 else (32, 36)
+        min_yaw = 0.34 if is_r50 else 0.36
+        min_hr, max_hr = (0.27, 0.80) if is_r50 else (0.29, 0.78)
+        min_lap = 9.0 if is_r50 else 12.0
+        min_eye_lap = 7.0 if is_r50 else 8.0
+
+        if face_crop is None or face_crop.size == 0 or det_score < min_det:
             return False, 0.0, 0.0
         w, h = int(face_coords[2]), int(face_coords[3])
-        if w < 32 or h < 36:
+        if w < min_w or h < min_h:
             return False, 0.0, 0.0
         aspect = float(w) / max(float(h), 1.0)
         if aspect < 0.62 or aspect > 1.25:
@@ -2513,15 +2521,15 @@ class FaceTrackerEngine:
             return False, 0.0, 0.0
         d_re_nose = math.hypot(nt_x - re_x, nt_y - re_y)
         d_le_nose = math.hypot(nt_x - le_x, nt_y - le_y)
-        if min(d_re_nose, d_le_nose) / max(d_re_nose, d_le_nose, 1e-4) < 0.36:
+        if min(d_re_nose, d_le_nose) / max(d_re_nose, d_le_nose, 1e-4) < min_yaw:
             return False, 0.0, 0.0
         eye_avg_y = (re_y + le_y) / 2.0
         mouth_y = (rcm_y + lcm_y) / 2.0
         if (nt_y - eye_avg_y) < (0.08 * eye_dist) or (mouth_y - nt_y) < (0.08 * eye_dist):
             return False, 0.0, 0.0
         h_ratio = (mouth_y - eye_avg_y) / max(float(h), 1.0)
-        # Reject severe floor-gazing (compressed <0.29) or chin-up closed-eye frames (>0.78)
-        if h_ratio < 0.29 or h_ratio > 0.78:
+        # Reject severe floor-gazing or chin-up closed-eye frames
+        if h_ratio < min_hr or h_ratio > max_hr:
             return False, 0.0, 0.0
 
         try:
@@ -2537,14 +2545,14 @@ class FaceTrackerEngine:
             if float(np.mean(inner_gray >= 250)) > 0.26:
                 return False, 0.0, 0.0
             inner_lap = float(cv2.Laplacian(inner_gray, cv2.CV_64F).var())
-            if inner_lap < 12.0:
+            if inner_lap < min_lap:
                 return False, 0.0, inner_lap
             if ch >= 32 and cw >= 32:
                 upper_eye = inner_gray[:max(1, int(inner_gray.shape[0] * 0.50)), :]
-                if upper_eye.size > 0 and float(cv2.Laplacian(upper_eye, cv2.CV_64F).var()) < 8.0:
+                if upper_eye.size > 0 and float(cv2.Laplacian(upper_eye, cv2.CV_64F).var()) < min_eye_lap:
                     return False, 0.0, inner_lap
             quality_score = inner_lap * (float(w) / 40.0)
-            return True, max(quality_score, 12.0), inner_lap
+            return True, max(quality_score, min_lap), inner_lap
         except Exception:
             return False, 0.0, 0.0
 

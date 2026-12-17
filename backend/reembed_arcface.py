@@ -226,6 +226,36 @@ def reembed_db(db_path: str, arc_model_path: str, det_model_path: str, cuda_dev:
             kept_empty += 1
 
     conn.commit()
+
+    # Also re-embed any active/inactive blacklist_watchlist rows if present in this DB
+    has_wl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='blacklist_watchlist'"
+    ).fetchone()
+    if has_wl:
+        wl_rows = conn.execute("SELECT id, photo_b64, crops_json FROM blacklist_watchlist").fetchall()
+        wl_upd = 0
+        for wid, pb64, cj in wl_rows:
+            wcrops = json.loads(cj) if cj else ([pb64] if pb64 else [])
+            w_embs = []
+            for cb in wcrops[:6]:
+                img = _decode_b64_bgr(cb)
+                if img is None:
+                    continue
+                cand_img, face = _detect_primary_face(yunet, img, arc_sess, arc_in_name, anchor_emb=w_embs[0] if w_embs else None)
+                if face is None:
+                    continue
+                emb = _embed_face(cand_img, face, arc_sess, arc_in_name)
+                if emb is not None:
+                    w_embs.append(emb)
+            if w_embs:
+                conn.execute(
+                    "UPDATE blacklist_watchlist SET embedding_json = ? WHERE id = ?",
+                    (json.dumps(w_embs[0].tolist()), wid),
+                )
+                wl_upd += 1
+        conn.commit()
+        print(f"[reembed] watchlist_updated={wl_upd}")
+
     conn.close()
     print(f"[reembed] updated={updated}, no_face_detected={kept_empty}, rejected_outliers={skipped_outlier}")
     audit_db_collisions(db_path)
