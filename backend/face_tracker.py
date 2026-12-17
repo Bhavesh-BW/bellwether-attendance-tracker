@@ -1703,9 +1703,17 @@ class FaceTrackerEngine:
         # Load AI models
         det_path = str(MODELS / 'face_detection_yunet_2023mar.onnx')
         rec_path = str(MODELS / 'face_recognition_sface_2021dec.onnx')
-        arcface_path = os.environ.get('ARCFACE_MODEL_PATH') or str(MODELS / 'w600k_mbf.onnx')
+        arcface_path = os.environ.get('ARCFACE_MODEL_PATH') or ''
+        if not arcface_path:
+            use_r50 = os.environ.get('USE_ARCFACE_R50', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+            r50_candidate = str(MODELS / 'w600k_r50.onnx')
+            if use_r50 and os.path.exists(r50_candidate):
+                arcface_path = r50_candidate
+            else:
+                arcface_path = str(MODELS / 'w600k_mbf.onnx')
         if not os.path.exists(arcface_path):
             arcface_path = str(MODELS / 'w600k_mbf.onnx')
+        self.arcface_model_name = Path(arcface_path).name if os.path.exists(arcface_path) else 'sface'
         gender_path = str(MODELS / 'genderage.onnx')
 
         self.detector = cv2.FaceDetectorYN_create(det_path, '', (1280, 720), 0.42, 0.3, 1000)
@@ -2476,14 +2484,14 @@ class FaceTrackerEngine:
             return False, 0.0
 
     def _score_capture_snapshot(self, face_crop: np.ndarray, face_coords: np.ndarray, det_score: float):
-        """Stage-1 corridor capture scorer rejecting clipped glare, heavy blur, extreme angles, and dead shadows."""
-        if face_crop is None or face_crop.size == 0 or det_score < 0.44:
+        """Stage-1 corridor capture scorer rejecting clipped glare, heavy blur, extreme pitch/yaw, and tiny thumbnails."""
+        if face_crop is None or face_crop.size == 0 or det_score < 0.50:
             return False, 0.0, 0.0
         w, h = int(face_coords[2]), int(face_coords[3])
-        if w < 22 or h < 26:
+        if w < 32 or h < 36:
             return False, 0.0, 0.0
         aspect = float(w) / max(float(h), 1.0)
-        if aspect < 0.60 or aspect > 1.28:
+        if aspect < 0.62 or aspect > 1.25:
             return False, 0.0, 0.0
         if len(face_coords) < 14:
             return False, 0.0, 0.0
@@ -2494,25 +2502,26 @@ class FaceTrackerEngine:
         rcm_x, rcm_y = face_coords[10], face_coords[11]
         lcm_x, lcm_y = face_coords[12], face_coords[13]
         eye_dx = le_x - re_x
-        if eye_dx <= 4.0 or abs(le_y - re_y) > eye_dx * 0.88:
+        if eye_dx <= 5.0 or abs(le_y - re_y) > eye_dx * 0.80:
             return False, 0.0, 0.0
         eye_dist = math.hypot(eye_dx, abs(le_y - re_y))
         eye_ratio = eye_dist / max(float(w), 1.0)
-        if eye_ratio < 0.16 or eye_ratio > 0.72:
+        if eye_ratio < 0.18 or eye_ratio > 0.70:
             return False, 0.0, 0.0
         mouth_dx = lcm_x - rcm_x
-        if mouth_dx <= 2.0 or abs(lcm_y - rcm_y) > max(mouth_dx * 0.88, 8.5):
+        if mouth_dx <= 2.5 or abs(lcm_y - rcm_y) > max(mouth_dx * 0.80, 8.0):
             return False, 0.0, 0.0
         d_re_nose = math.hypot(nt_x - re_x, nt_y - re_y)
         d_le_nose = math.hypot(nt_x - le_x, nt_y - le_y)
-        if min(d_re_nose, d_le_nose) / max(d_re_nose, d_le_nose, 1e-4) < 0.30:
+        if min(d_re_nose, d_le_nose) / max(d_re_nose, d_le_nose, 1e-4) < 0.36:
             return False, 0.0, 0.0
         eye_avg_y = (re_y + le_y) / 2.0
         mouth_y = (rcm_y + lcm_y) / 2.0
-        if (nt_y - eye_avg_y) < (0.06 * eye_dist) or (mouth_y - nt_y) < (0.06 * eye_dist):
+        if (nt_y - eye_avg_y) < (0.08 * eye_dist) or (mouth_y - nt_y) < (0.08 * eye_dist):
             return False, 0.0, 0.0
         h_ratio = (mouth_y - eye_avg_y) / max(float(h), 1.0)
-        if h_ratio < 0.24 or h_ratio > 0.88:
+        # Reject severe floor-gazing (compressed <0.29) or chin-up closed-eye frames (>0.78)
+        if h_ratio < 0.29 or h_ratio > 0.78:
             return False, 0.0, 0.0
 
         try:
@@ -2523,15 +2532,19 @@ class FaceTrackerEngine:
                 inner_gray = gray
             mean_v = float(np.mean(inner_gray))
             std_v = float(np.std(inner_gray))
-            if mean_v < 22.0 or mean_v > 240.0 or std_v < 9.0:
+            if mean_v < 24.0 or mean_v > 238.0 or std_v < 10.0:
                 return False, 0.0, 0.0
-            if float(np.mean(inner_gray >= 250)) > 0.28:
+            if float(np.mean(inner_gray >= 250)) > 0.26:
                 return False, 0.0, 0.0
             inner_lap = float(cv2.Laplacian(inner_gray, cv2.CV_64F).var())
-            if inner_lap < 8.0:
+            if inner_lap < 12.0:
                 return False, 0.0, inner_lap
+            if ch >= 32 and cw >= 32:
+                upper_eye = inner_gray[:max(1, int(inner_gray.shape[0] * 0.50)), :]
+                if upper_eye.size > 0 and float(cv2.Laplacian(upper_eye, cv2.CV_64F).var()) < 8.0:
+                    return False, 0.0, inner_lap
             quality_score = inner_lap * (float(w) / 40.0)
-            return True, max(quality_score, 8.0), inner_lap
+            return True, max(quality_score, 12.0), inner_lap
         except Exception:
             return False, 0.0, 0.0
 
@@ -3475,13 +3488,13 @@ class FaceTrackerEngine:
                                 elif is_crisp_rescue_snap and sim < (0.450 if is_exit_camera else 0.445):
                                     min_crop_sim = rescue_floor
                                 elif mv.get('is_enrolled'):
-                                    min_crop_sim = 0.445 if is_exit_camera else 0.435
+                                    min_crop_sim = 0.455 if is_exit_camera else 0.445
                                 else:
                                     min_crop_sim = 0.52 if is_exit_camera else 0.50
                                 if max_indiv < min_crop_sim:
                                     mv, sim = None, 0.0
-                                elif mv.get('is_enrolled') and (not mv.get('is_ignored')) and (not is_crisp_rescue_snap) and max_indiv < 0.465:
-                                    if snap.get('det_score', 0) < 0.60 or snap.get('quality_score', 0) < 18.0:
+                                elif mv.get('is_enrolled') and (not mv.get('is_ignored')) and (not is_crisp_rescue_snap) and max_indiv < 0.468:
+                                    if snap.get('det_score', 0) < 0.64 or snap.get('quality_score', 0) < 24.0:
                                         mv, sim = None, 0.0
 
                         if (not EMPLOYEE_ONLY_MODE) and is_exit_camera and mv is not None and not mv.get('is_enrolled'):
@@ -3540,12 +3553,13 @@ class FaceTrackerEngine:
                             agree_thr = 0.395
                         else:
                             crisp_single = (
-                                best_sim >= 0.465
+                                best_sim >= 0.468
                                 and best_snap is not None
-                                and best_snap.get('det_score', 0) >= 0.68
-                                and best_snap.get('quality_score', 0) >= 28.0
+                                and int(best_snap.get('w', 0)) >= 40
+                                and best_snap.get('det_score', 0) >= 0.72
+                                and best_snap.get('quality_score', 0) >= 40.0
                             )
-                            agree_thr = 0.415
+                            agree_thr = 0.430
                         if (not job.get('is_final')) and n_valid_snaps < 2:
                             best_match = None
                         elif n_valid_snaps >= 2:
@@ -3996,7 +4010,11 @@ class FaceTrackerEngine:
                                         ef = mat_b[j].copy()
                                         nv = float(np.linalg.norm(ef))
                                         if nv > 1e-6:
-                                            vis_embeddings.append((ef / nv).astype(np.float32))
+                                            ef_norm = (ef / nv).astype(np.float32)
+                                            # Drop corrupt/extreme-profile outlier vectors mixed inside legacy blobs
+                                            if vis_embeddings and float(np.dot(ef_norm, vis_embeddings[0])) < 0.50:
+                                                continue
+                                            vis_embeddings.append(ef_norm)
                                             vis_photo_idxs.append(j)
                             except Exception:
                                 vis_embeddings = []
@@ -4902,7 +4920,7 @@ class FaceTrackerEngine:
 
         for pos in range(len(top_vals)):
             s_val = float(top_vals[pos])
-            if s_val < 0.35:
+            if s_val < 0.25:
                 break
             row_i = int(top_idxs[pos])
             if row_i < 0 or row_i >= n_idx_list:
@@ -4961,15 +4979,19 @@ class FaceTrackerEngine:
         if best_enrolled_vis is not None:
             if best_enrolled_sim >= 0.60:
                 enr_gap = 0.0
-            elif best_enrolled_sim >= 0.54:
+            elif best_enrolled_sim >= 0.55:
                 enr_gap = 0.020
+            elif best_enrolled_sim >= 0.50:
+                enr_gap = 0.035
+            elif best_enrolled_sim >= 0.475:
+                enr_gap = 0.050
             else:
-                enr_gap = 0.030
+                enr_gap = 0.065
             if _passes_distinct_margin(best_enrolled_vis, best_enrolled_sim, min_gap=enr_gap, high_conf_bypass=0.60, enrolled_only=True):
                 return _ret(best_enrolled_vis, best_enrolled_sim, best_enrolled_pidx)
             return _ret(None, 0.0, 0)
 
-        # High-margin crisp-face rescue (0.405-0.444 entry / 0.415-0.449 exit) when Top-1 beats #2 by >= 0.090
+        # High-margin crisp-face rescue (0.405-0.444 entry / 0.415-0.449 exit) when Top-1 beats #2 by >= 0.095
         if allow_rescue:
             rescue_floor = 0.415 if is_exit else 0.405
             rescue_vis = None
@@ -4995,7 +5017,7 @@ class FaceTrackerEngine:
                     rescue_sim = sim
                     rescue_pidx = int(photo_idxs[row_i]) if row_i < n_p_idxs else 0
             if rescue_vis is not None:
-                if _passes_distinct_margin(rescue_vis, rescue_sim, min_gap=0.090, high_conf_bypass=0.60, enrolled_only=True):
+                if _passes_distinct_margin(rescue_vis, rescue_sim, min_gap=0.095, high_conf_bypass=0.60, enrolled_only=True):
                     return _ret(rescue_vis, rescue_sim, rescue_pidx)
             return _ret(None, 0.0, 0)
 
@@ -7356,31 +7378,36 @@ class FaceTrackerEngine:
             target_id = self.get_next_employee_id().strip()
 
         target_name = (name or '').strip() or target_id
+        _nl = target_name.lower()
+        inferred_gender = 'male' if _nl.startswith(('mr.', 'mr ')) else ('female' if _nl.startswith(('ms.', 'ms ', 'mrs.', 'mrs ', 'miss ')) else None)
         now_iso = get_ist_iso()
 
         if emb is None:
-            # Generate unit normalized embedding if no photo provided
-            rng = np.random.RandomState(abs(hash(target_name)) % (2**31))
-            emb = rng.randn(512 if getattr(self, 'arcface_sess', None) is not None else 128).astype(np.float32)
-            emb = emb / np.linalg.norm(emb)
-            valid_embeddings = [emb]
-
-        primary_photo = valid_crops[0] if valid_crops else (photo_b64 or '')
-        crops = valid_crops if valid_crops else ([photo_b64] if photo_b64 else [])
-        expected_dim = 512 if getattr(self, 'arcface_sess', None) is not None else 128
-        all_embs = [
-            (np.asarray(e, dtype=np.float32).flatten() / (float(np.linalg.norm(e)) + 1e-9)).astype(np.float32)
-            for e in (valid_embeddings if valid_embeddings else [emb])
-            if e is not None and len(np.asarray(e).flatten()) == expected_dim and float(np.linalg.norm(e)) > 1e-6
-        ]
-        if not all_embs:
-            emb_f = (np.asarray(emb, dtype=np.float32).flatten() / (float(np.linalg.norm(emb)) + 1e-9)).astype(np.float32)
-            all_embs = [emb_f]
-        emb = all_embs[0]
-        emb_photo_idxs = list(range(len(all_embs)))
-        emb_blob_bytes = np.stack(all_embs, axis=0).astype(np.float32).tobytes()
-        emb_json = json.dumps(emb.tolist())
-        crops_json = json.dumps(crops)
+            # Do not inject synthetic random embeddings into gallery when photo is missing
+            all_embs = []
+            emb_photo_idxs = []
+            emb_blob_bytes = b''
+            emb_json = None
+            primary_photo = photo_b64 or ''
+            crops = []
+            crops_json = json.dumps(crops)
+        else:
+            primary_photo = valid_crops[0] if valid_crops else (photo_b64 or '')
+            crops = valid_crops if valid_crops else ([photo_b64] if photo_b64 else [])
+            expected_dim = 512 if getattr(self, 'arcface_sess', None) is not None else 128
+            all_embs = [
+                (np.asarray(e, dtype=np.float32).flatten() / (float(np.linalg.norm(e)) + 1e-9)).astype(np.float32)
+                for e in (valid_embeddings if valid_embeddings else [emb])
+                if e is not None and len(np.asarray(e).flatten()) == expected_dim and float(np.linalg.norm(e)) > 1e-6
+            ]
+            if not all_embs:
+                emb_f = (np.asarray(emb, dtype=np.float32).flatten() / (float(np.linalg.norm(emb)) + 1e-9)).astype(np.float32)
+                all_embs = [emb_f]
+            emb = all_embs[0]
+            emb_photo_idxs = list(range(len(all_embs)))
+            emb_blob_bytes = np.stack(all_embs, axis=0).astype(np.float32).tobytes()
+            emb_json = json.dumps(emb.tolist())
+            crops_json = json.dumps(crops)
 
         with self.matrix_lock:
             # If photo matched an existing auto-assigned visitor with a different ID, merge it!
@@ -7452,8 +7479,8 @@ class FaceTrackerEngine:
                     'shift_end': shift_end,
                     'early_threshold_mins': early_threshold_mins,
                     'is_ignored': bool(is_ignored),
-                    'gender': 'male',
-                    'gender_locked': True,
+                    'gender': inferred_gender,
+                    'gender_locked': False,
                     'age': 35,
                     'embedding': emb,
                     'embeddings': all_embs,
@@ -7492,7 +7519,7 @@ class FaceTrackerEngine:
                     id, emp_code, name, department, designation, is_enrolled, gender, gender_confidence, age,
                     embedding_json, embeddings_blob, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, gender_locked, enrollment_date, total_sightings, org_id,
                     shift_name, shift_start, shift_end, early_threshold_mins, is_ignored
-                ) VALUES (?, ?, ?, ?, ?, 1, 'male', 0.95, 35, ?, ?, ?, ?, NULL, NULL, NULL, 0, 1, ?, 0, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, 0.90, 35, ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, ?, 0, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     department = excluded.department,
@@ -7509,7 +7536,7 @@ class FaceTrackerEngine:
                     shift_end = excluded.shift_end,
                     early_threshold_mins = excluded.early_threshold_mins,
                     is_ignored = excluded.is_ignored
-            """, (target_id, target_id, target_name, department, designation, emb_json, sqlite3.Binary(emb_blob_bytes), primary_photo, crops_json, now_iso, org_id, shift_name, shift_start, shift_end, early_threshold_mins, 1 if is_ignored else 0))
+            """, (target_id, target_id, target_name, department, designation, inferred_gender, emb_json, sqlite3.Binary(emb_blob_bytes) if emb_blob_bytes else None, primary_photo, crops_json, now_iso, org_id, shift_name, shift_start, shift_end, early_threshold_mins, 1 if is_ignored else 0))
         ], db_path=target_db_path)
 
         clean_prof = {k: v for k, v in prof.items() if k not in ('embedding', 'embeddings', 'embedding_photo_idxs')}
