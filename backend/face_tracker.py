@@ -4006,8 +4006,10 @@ class FaceTrackerEngine:
                 if EMPLOYEE_ONLY_MODE:
                     try:
                         cur_uv.execute('''
-                            SELECT id, gender, embedding_json, last_seen, embeddings_blob,
-                                   CASE WHEN crops_json IS NOT NULL AND crops_json LIKE '%","%' THEN 1 ELSE 0 END AS has_multi,
+                            SELECT id, gender,
+                                   CASE WHEN embeddings_blob IS NULL THEN embedding_json ELSE NULL END,
+                                   last_seen, embeddings_blob,
+                                   CASE WHEN embeddings_blob IS NULL AND crops_json IS NOT NULL AND crops_json LIKE '%","%' THEN 1 ELSE 0 END AS has_multi,
                                    gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera,
                                    emp_code, name, department, designation, is_enrolled,
                                    COALESCE(org_id, 'medanta'), restricted_cameras,
