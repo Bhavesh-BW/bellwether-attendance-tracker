@@ -123,20 +123,28 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
   const [isSavingName, setIsSavingName] = useState(false);
   const [actionNotice, setActionNotice] = useState(null);
   const [isPhotoLoading, setIsPhotoLoading] = useState(false);
-  const [isDownloadingJourney, setIsDownloadingJourney] = useState(false);
+  const [downloadingKey, setDownloadingKey] = useState(null);
   const addFileInputRef = React.useRef(null);
   const replaceFileInputRef = React.useRef(null);
 
-  const handleDownloadJourney = async () => {
+  const handleDownloadJourney = async ({
+    startDate = null,
+    endDate = null,
+    filterLabel = null,
+    key = 'range'
+  } = {}) => {
     const targetId = journey?.employee_id || journey?.visitor_id || visitorId;
-    if (!targetId || isDownloadingJourney) return;
-    setIsDownloadingJourney(true);
+    if (!targetId || downloadingKey) return;
+    const effStart = startDate || dateRange?.start || getTodayDateStr();
+    const effEnd = endDate || (startDate ? startDate : (dateRange?.end || effStart));
+    const effLabel = filterLabel || dateRange?.label || 'Today';
+    setDownloadingKey(key);
     try {
       const params = new URLSearchParams({
         employee_id: String(targetId),
-        start_date: dateRange?.start || getTodayDateStr(),
-        end_date: dateRange?.end || dateRange?.start || getTodayDateStr(),
-        filter_label: dateRange?.label || 'Today'
+        start_date: effStart,
+        end_date: effEnd,
+        filter_label: effLabel
       });
       const res = await fetch(`/api/employees/journey/export?${params.toString()}`);
       if (!res.ok) {
@@ -146,9 +154,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
       const blob = await res.blob();
       const disp = res.headers.get('Content-Disposition') || '';
       const fnMatch = disp.match(/filename="?([^"]+)"?/i);
-      const dateSlug = (dateRange?.start === dateRange?.end)
-        ? (dateRange?.start || getTodayDateStr())
-        : `${dateRange?.start || getTodayDateStr()}_to_${dateRange?.end || getTodayDateStr()}`;
+      const dateSlug = (effStart === effEnd) ? effStart : `${effStart}_to_${effEnd}`;
       const fallbackName = `${String(targetId).replace(/[^A-Za-z0-9_-]+/g, '_')}_${dateSlug}_journey.jpg`;
       const filename = fnMatch ? fnMatch[1] : fallbackName;
 
@@ -165,7 +171,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
     } catch (err) {
       setActionNotice({ type: 'error', text: err.message || 'Failed to download journey image' });
     } finally {
-      setIsDownloadingJourney(false);
+      setDownloadingKey(null);
     }
   };
 
@@ -772,8 +778,8 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <button
               type="button"
-              onClick={handleDownloadJourney}
-              disabled={isDownloadingJourney || loading || !journey}
+              onClick={() => handleDownloadJourney()}
+              disabled={Boolean(downloadingKey) || loading || !journey}
               title={`Download ${dateRange?.label || 'Today'} journey card with Employee ID & photos (WhatsApp-ready JPG)`}
               style={{
                 display: 'inline-flex',
@@ -782,11 +788,11 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                 padding: '7px 14px',
                 borderRadius: '8px',
                 border: '1px solid #0284c7',
-                backgroundColor: isDownloadingJourney ? '#38bdf8' : '#0284c7',
+                backgroundColor: downloadingKey === 'range' ? '#38bdf8' : '#0284c7',
                 color: '#ffffff',
                 fontSize: '12px',
                 fontWeight: '700',
-                cursor: (isDownloadingJourney || loading || !journey) ? 'wait' : 'pointer',
+                cursor: (Boolean(downloadingKey) || loading || !journey) ? 'wait' : 'pointer',
                 opacity: (loading || !journey) ? 0.6 : 1,
                 boxShadow: '0 2px 4px rgba(2, 132, 199, 0.2)'
               }}
@@ -796,7 +802,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              <span>{isDownloadingJourney ? 'Generating...' : 'Download Journey'}</span>
+              <span>{downloadingKey === 'range' ? 'Generating...' : 'Download Journey'}</span>
             </button>
 
             {isEnrolled && (
@@ -1526,6 +1532,37 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                                   <span>Journey</span>
                                   <span>➔</span>
                                 </button>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadingKey)}
+                                  onClick={() => handleDownloadJourney({
+                                    startDate: rec.date,
+                                    endDate: rec.date,
+                                    filterLabel: rec.date === getTodayDateStr() ? 'Today' : (rec.date === getNDaysAgoStr(1) ? 'Yesterday' : 'Single Day'),
+                                    key: `row:${rec.date}`
+                                  })}
+                                  style={{
+                                    padding: '4px 8px',
+                                    fontSize: '11px',
+                                    fontWeight: '700',
+                                    borderRadius: '6px',
+                                    border: '1px solid #0284c7',
+                                    backgroundColor: downloadingKey === `row:${rec.date}` ? '#38bdf8' : '#0284c7',
+                                    color: '#ffffff',
+                                    cursor: downloadingKey ? 'wait' : 'pointer',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px'
+                                  }}
+                                  title={`Download ${rec.date} journey card (JPG)`}
+                                >
+                                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                    <polyline points="7 10 12 15 17 10" />
+                                    <line x1="12" y1="15" x2="12" y2="3" />
+                                  </svg>
+                                  <span>{downloadingKey === `row:${rec.date}` ? '...' : 'Card'}</span>
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -1680,6 +1717,40 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
                             }}>
                               {dayGroup.status === 'On Duty' ? '● On Duty' : (dayGroup.status === 'Checked Out' ? '✓ Checked Out' : '✓ Completed')}
                             </span>
+                            <button
+                              type="button"
+                              disabled={Boolean(downloadingKey)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDownloadJourney({
+                                  startDate: dayGroup.date,
+                                  endDate: dayGroup.date,
+                                  filterLabel: dayGroup.date === getTodayDateStr() ? 'Today' : (dayGroup.date === getNDaysAgoStr(1) ? 'Yesterday' : 'Single Day'),
+                                  key: `day:${dayGroup.date}`
+                                });
+                              }}
+                              title={`Download ${dayGroup.date} journey card (JPG for WhatsApp)`}
+                              style={{
+                                border: '1px solid #0284c7',
+                                backgroundColor: downloadingKey === `day:${dayGroup.date}` ? '#38bdf8' : '#0284c7',
+                                color: '#ffffff',
+                                fontSize: '11px',
+                                fontWeight: '700',
+                                padding: '4px 10px',
+                                borderRadius: '6px',
+                                cursor: downloadingKey ? 'wait' : 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px'
+                              }}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                <polyline points="7 10 12 15 17 10" />
+                                <line x1="12" y1="15" x2="12" y2="3" />
+                              </svg>
+                              <span>{downloadingKey === `day:${dayGroup.date}` ? 'Saving...' : 'Download Day'}</span>
+                            </button>
                             <button
                               onClick={(e) => {
                                 e.stopPropagation();
