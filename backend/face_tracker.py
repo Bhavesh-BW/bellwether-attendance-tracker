@@ -1694,6 +1694,7 @@ class FaceTrackerEngine:
         self.running = True
         self.active_camera = 'staff' if 'staff' in CAMERA_SOURCES else next(iter(CAMERA_SOURCES.keys()), None)
         self.alert_queues = []
+        self._last_sighting_sse_ts = 0.0
         self.recent_transits = collections.deque(maxlen=50)
         self._fallback_lock = threading.Condition()
         self.detector_lock = threading.Lock()
@@ -2021,6 +2022,31 @@ class FaceTrackerEngine:
             if dq in self.alert_queues:
                 self.alert_queues.remove(dq)
 
+    def _broadcast_sighting(self, visitor_id: str, camera_id: str, org_id: str, ts_iso: str = ''):
+        """Push a lightweight throttled SSE ping (max 1 per 1.5s) so open UI lists refresh promptly on new sightings."""
+        if not self.alert_queues:
+            return
+        now_m = time.monotonic()
+        if (now_m - getattr(self, '_last_sighting_sse_ts', 0.0)) < 1.5:
+            return
+        self._last_sighting_sse_ts = now_m
+        s_payload = {
+            '_event_type': 'sighting',
+            'visitor_id': visitor_id,
+            'camera_id': camera_id,
+            'org_id': org_id or '',
+            'ts': ts_iso,
+        }
+        dead_queues = []
+        for q in list(self.alert_queues):
+            try:
+                q.put_nowait(s_payload)
+            except Exception:
+                dead_queues.append(q)
+        for dq in dead_queues:
+            if dq in self.alert_queues:
+                self.alert_queues.remove(dq)
+
     def _broadcast_transit(self, transit_payload: dict):
         self.recent_transits.appendleft(transit_payload)
         t_payload = dict(transit_payload)
@@ -2029,6 +2055,31 @@ class FaceTrackerEngine:
         for q in self.alert_queues:
             try:
                 q.put_nowait(t_payload)
+            except Exception:
+                dead_queues.append(q)
+        for dq in dead_queues:
+            if dq in self.alert_queues:
+                self.alert_queues.remove(dq)
+
+    def _broadcast_sighting(self, visitor_id: str, camera_id: str, org_id: str, ts_iso: str = ''):
+        """Push a lightweight throttled SSE ping (max 1 per 1.5s) so open UI lists refresh promptly on new sightings."""
+        if not self.alert_queues:
+            return
+        now_m = time.monotonic()
+        if (now_m - getattr(self, '_last_sighting_sse_ts', 0.0)) < 1.5:
+            return
+        self._last_sighting_sse_ts = now_m
+        s_payload = {
+            '_event_type': 'sighting',
+            'visitor_id': visitor_id,
+            'camera_id': camera_id,
+            'org_id': org_id or '',
+            'ts': ts_iso,
+        }
+        dead_queues = []
+        for q in list(self.alert_queues):
+            try:
+                q.put_nowait(s_payload)
             except Exception:
                 dead_queues.append(q)
         for dq in dead_queues:
@@ -3332,6 +3383,7 @@ class FaceTrackerEngine:
                 }
 
         self.record_attendance_event(visitor_id, cam_id, cam_role, now_iso)
+        self._broadcast_sighting(visitor_id, cam_id, cam_org, now_iso)
 
         if EMPLOYEE_ONLY_MODE or visitor_id in self.locked_genders or matched_visitor.get('gender_locked') or instant_gender is None:
             gender = matched_visitor.get('gender', 'male')

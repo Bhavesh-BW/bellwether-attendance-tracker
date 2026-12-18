@@ -75,10 +75,19 @@ export default function App() {
   const [editOrgName, setEditOrgName] = useState('');
   const [isSavingOrgName, setIsSavingOrgName] = useState(false);
 
+  const lastStaticMetaFetchRef = useRef(0);
+  const lastFetchDataAtRef = useRef(0);
+  const sseFetchTimerRef = useRef(null);
+
   // Fetch KPI & status data
   const fetchData = useCallback(async () => {
     const reqRange = trendRangeRef.current || 'today';
     const reqOrg = activeOrgIdRef.current || 'bellwether';
+    lastFetchDataAtRef.current = Date.now();
+    const shouldFetchStatic = (Date.now() - lastStaticMetaFetchRef.current) >= 45000;
+    if (shouldFetchStatic) {
+      lastStaticMetaFetchRef.current = Date.now();
+    }
     try {
       const ts = Date.now();
       const [kpiRes, camRes, trendRes, visRes, watchRes, alertRes, orgRes, faceDbRes] = await Promise.all([
@@ -88,8 +97,8 @@ export default function App() {
         fetch(`/api/visitors?limit=100&org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/watchlist?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/alerts?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-        fetch(`/api/orgs?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-        fetch(`/api/face-dbs?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
+        shouldFetchStatic ? fetch(`/api/orgs?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null) : Promise.resolve(null),
+        shouldFetchStatic ? fetch(`/api/face-dbs?org_id=${encodeURIComponent(reqOrg)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null) : Promise.resolve(null)
       ]);
 
       // Ignore stale responses if the user switched org mid-flight
@@ -285,6 +294,16 @@ export default function App() {
           console.error("Error processing SSE zone_intrusion event:", err);
         }
       });
+      evtSource.addEventListener('sighting', () => {
+        // Coalesce burst sightings cleanly (min 2s spacing) for fast balanced UI updates
+        if (sseFetchTimerRef.current) return;
+        const elapsed = Date.now() - lastFetchDataAtRef.current;
+        const waitMs = elapsed >= 2000 ? 250 : Math.max(250, 2000 - elapsed);
+        sseFetchTimerRef.current = setTimeout(() => {
+          sseFetchTimerRef.current = null;
+          fetchData();
+        }, waitMs);
+      });
       evtSource.onerror = () => {
         // SSE reconnect handles automatically
       };
@@ -292,11 +311,15 @@ export default function App() {
       console.warn("SSE stream unavailable:", e);
     }
     return () => {
+      if (sseFetchTimerRef.current) {
+        clearTimeout(sseFetchTimerRef.current);
+        sseFetchTimerRef.current = null;
+      }
       if (evtSource) {
         evtSource.close();
       }
     };
-  }, []);
+  }, [fetchData]);
 
   const handleDismissAlert = useCallback((dismissedAlert) => {
     const aid = (typeof dismissedAlert === 'object' && dismissedAlert !== null)
@@ -313,10 +336,10 @@ export default function App() {
     setActiveAlert(null);
   }, []);
 
-  // Periodic polling for KPIs and visitor logs
+  // Fallback periodic heartbeat (10s) — live captures trigger immediate coalesced refresh via SSE
   useEffect(() => {
     fetchData();
-    const interval = setInterval(fetchData, 4000);
+    const interval = setInterval(fetchData, 10000);
     return () => clearInterval(interval);
   }, [fetchData]);
 

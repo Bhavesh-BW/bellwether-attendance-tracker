@@ -613,19 +613,49 @@ export default function EmployeeRegistry({
     return () => clearTimeout(timer);
   }, [fetchLedger, activeSection, activeOrgId, ledgerDate, ledgerPage, ledgerStatusFilter, ledgerDeptFilter, ledgerSearch, absentSubTab, absencePeriod, absenceCustomStart, absenceCustomEnd]);
 
-  // Throttled silent background refresh only when sightings actually advance (>= 15s cooldown)
+  // Track actual latest sighting timestamp across ALL visitors (avoiding pinned blacklisted row #0)
+  const latestSightingSig = useMemo(() => {
+    if (!Array.isArray(visitors) || visitors.length === 0) return '0';
+    let maxLs = '';
+    for (let i = 0; i < visitors.length; i++) {
+      const ls = String(visitors[i]?.last_seen || '');
+      if (ls > maxLs) maxLs = ls;
+    }
+    return `${visitors.length}|${maxLs}`;
+  }, [visitors]);
+
+  // Balanced silent background refresh on Ledger/Absent when new sightings arrive (6s cooldown + trailing sync)
   const lastLedgerBgSyncRef = useRef(0);
   const lastLedgerVisSigRef = useRef('');
+  const ledgerTrailingTimerRef = useRef(null);
   useEffect(() => {
     if ((activeSection !== 'ledger' && activeSection !== 'absent') || !ledgerDataRef.current) return;
-    const sig = visitors && visitors.length > 0 ? `${visitors[0]?.id || ''}|${visitors[0]?.last_seen || ''}|${visitors.length}` : '0';
-    if (sig === lastLedgerVisSigRef.current) return;
-    const now = Date.now();
-    if (now - lastLedgerBgSyncRef.current < 15000) return;
-    lastLedgerVisSigRef.current = sig;
-    lastLedgerBgSyncRef.current = now;
-    fetchLedger(true);
-  }, [visitors, activeSection, fetchLedger]);
+    if (latestSightingSig === lastLedgerVisSigRef.current) return;
+    lastLedgerVisSigRef.current = latestSightingSig;
+    const elapsed = Date.now() - lastLedgerBgSyncRef.current;
+    if (elapsed >= 6000) {
+      if (ledgerTrailingTimerRef.current) {
+        clearTimeout(ledgerTrailingTimerRef.current);
+        ledgerTrailingTimerRef.current = null;
+      }
+      lastLedgerBgSyncRef.current = Date.now();
+      fetchLedger(true);
+    } else if (!ledgerTrailingTimerRef.current) {
+      ledgerTrailingTimerRef.current = setTimeout(() => {
+        ledgerTrailingTimerRef.current = null;
+        if ((activeSection === 'ledger' || activeSection === 'absent') && ledgerDataRef.current) {
+          lastLedgerBgSyncRef.current = Date.now();
+          fetchLedger(true);
+        }
+      }, 6000 - elapsed);
+    }
+  }, [latestSightingSig, activeSection, fetchLedger]);
+
+  useEffect(() => {
+    return () => {
+      if (ledgerTrailingTimerRef.current) clearTimeout(ledgerTrailingTimerRef.current);
+    };
+  }, []);
 
   const openSingleOverride = (emp, defaultAction = 'check_out') => {
     setOverrideEmp(emp);
@@ -1309,28 +1339,42 @@ export default function EmployeeRegistry({
     setServerPageData(null);
   }, [activeOrgId]);
 
-  // Fetch true org-wide paginated employees (no 250-record cap) for Employee Details & Auto-Enrolled tabs
+  // Fetch true org-wide paginated employees (no 250-record cap) with 3s balanced real-time refresh + trailing sync
   const lastServerVisSyncRef = useRef(0);
   const lastServerVisSigRef = useRef('');
+  const serverTrailingTimerRef = useRef(null);
+  const prevServerTickRef = useRef(0);
+  const [serverRealtimeTick, setServerRealtimeTick] = useState(0);
   useEffect(() => {
     if (activeSection !== 'details' && activeSection !== 'auto_enroll') return;
     const reqId = ++serverReqRef.current;
     const controller = new AbortController();
     const orgParam = encodeURIComponent(activeOrgId || 'bellwether');
     const queryKey = `${orgParam}|${page}|${search}|${statusFilter}|${deptFilter}|${sortBy}|${activeSection}`;
-    const visSig = visitors && visitors.length > 0 ? `${visitors[0]?.id || ''}|${visitors[0]?.last_seen || ''}|${visitors.length}` : '0';
     const isQueryChange = prevServerQueryRef.current !== queryKey;
-    if (!isQueryChange) {
-      const now = Date.now();
-      if (visSig === lastServerVisSigRef.current || (now - lastServerVisSyncRef.current) < 15000) {
+    const isTickFire = prevServerTickRef.current !== serverRealtimeTick;
+    prevServerTickRef.current = serverRealtimeTick;
+    if (!isQueryChange && !isTickFire) {
+      if (latestSightingSig === lastServerVisSigRef.current) {
         return;
       }
-      lastServerVisSigRef.current = visSig;
-      lastServerVisSyncRef.current = now;
-    } else {
-      lastServerVisSigRef.current = visSig;
-      lastServerVisSyncRef.current = Date.now();
+      const elapsed = Date.now() - lastServerVisSyncRef.current;
+      if (elapsed < 3000) {
+        if (!serverTrailingTimerRef.current) {
+          serverTrailingTimerRef.current = setTimeout(() => {
+            serverTrailingTimerRef.current = null;
+            setServerRealtimeTick((t) => t + 1);
+          }, 3000 - elapsed);
+        }
+        return;
+      }
     }
+    if (serverTrailingTimerRef.current) {
+      clearTimeout(serverTrailingTimerRef.current);
+      serverTrailingTimerRef.current = null;
+    }
+    lastServerVisSigRef.current = latestSightingSig;
+    lastServerVisSyncRef.current = Date.now();
     prevServerQueryRef.current = queryKey;
     const delay = isQueryChange && search.trim() ? 160 : 0;
 
@@ -1361,7 +1405,13 @@ export default function EmployeeRegistry({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [activeOrgId, page, search, statusFilter, deptFilter, sortBy, activeSection, visitors]);
+  }, [activeOrgId, page, search, statusFilter, deptFilter, sortBy, activeSection, latestSightingSig, serverRealtimeTick]);
+
+  useEffect(() => {
+    return () => {
+      if (serverTrailingTimerRef.current) clearTimeout(serverTrailingTimerRef.current);
+    };
+  }, []);
 
   const deptCounts = useMemo(() => {
     const c = {};
