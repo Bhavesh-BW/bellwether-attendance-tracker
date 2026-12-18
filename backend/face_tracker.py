@@ -8288,6 +8288,477 @@ class FaceTrackerEngine:
             'today_attendance': today_rec
         }
 
+    def render_employee_journey_card_jpeg(
+        self,
+        visitor_id: str,
+        start_date: str = None,
+        end_date: str = None,
+        filter_label: str = None
+    ):
+        """Render a mobile-friendly, WhatsApp-ready vertical JPEG timeline card for an employee journey."""
+        journey = self.get_visitor_journey(visitor_id)
+        if not journey:
+            return None, None
+
+        today_str = get_ist_now().strftime('%Y-%m-%d')
+        s_date = str(start_date or today_str).strip()[:10]
+        e_date = str(end_date or s_date).strip()[:10]
+        if s_date > e_date:
+            s_date, e_date = e_date, s_date
+
+        emp_id = str(journey.get('employee_id') or visitor_id).strip()
+
+        def _bgr(hex_color: str):
+            h = hex_color.lstrip('#')
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+            return (b, g, r)
+
+        def _ascii(val) -> str:
+            if val is None:
+                return ''
+            s = str(val)
+            s = (s.replace('•', '|')
+                  .replace('–', '-')
+                  .replace('—', '-')
+                  .replace('→', '->')
+                  .replace('’', "'")
+                  .replace('“', '"')
+                  .replace('”', '"'))
+            return ''.join(ch for ch in s if 32 <= ord(ch) <= 126).strip()
+
+        def _trunc(text: str, font, scale: float, thick: int, max_w: int) -> str:
+            t = _ascii(text)
+            if not t or max_w <= 20:
+                return ''
+            (tw, _), _ = cv2.getTextSize(t, font, scale, thick)
+            if tw <= max_w:
+                return t
+            ell = '...'
+            lo, hi = 0, len(t)
+            best = ell
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = t[:mid].rstrip() + ell
+                (cw, _), _ = cv2.getTextSize(cand, font, scale, thick)
+                if cw <= max_w:
+                    best = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best
+
+        def _decode_cv(raw_bytes: bytes):
+            if not raw_bytes:
+                return None
+            try:
+                arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+                im = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                return im
+            except Exception:
+                return None
+
+        def _fit_cover(im, tw: int, th: int):
+            if im is None or im.size == 0:
+                return None
+            ih, iw = im.shape[:2]
+            if ih <= 0 or iw <= 0:
+                return None
+            scale = max(tw / float(iw), th / float(ih))
+            nw = max(tw, int(round(iw * scale)))
+            nh = max(th, int(round(ih * scale)))
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+            resized = cv2.resize(im, (nw, nh), interpolation=interp)
+            x0 = max(0, (nw - tw) // 2)
+            y0 = max(0, (nh - th) // 2)
+            return resized[y0:y0 + th, x0:x0 + tw].copy()
+
+        def _draw_pill(img, x: int, y: int, text: str, bg, fg, border=None, scale: float = 0.44, thick: int = 1, pad_x: int = 10, height: int = 24):
+            t = _ascii(text)
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            (tw, th), _ = cv2.getTextSize(t, font, scale, thick)
+            pw = tw + pad_x * 2
+            cv2.rectangle(img, (x, y), (x + pw, y + height), bg, -1)
+            if border is not None:
+                cv2.rectangle(img, (x, y), (x + pw, y + height), border, 1)
+            ty = y + (height + th) // 2 - 1
+            cv2.putText(img, t, (x + pad_x, ty), font, scale, fg, thick, cv2.LINE_AA)
+            return pw
+
+        def _draw_tile(img, x: int, y: int, w: int, h: int, photo_im, border_bgr, bg_bgr, caption: str, cap_color, empty_text: str = 'No Image'):
+            cv2.rectangle(img, (x, y), (x + w, y + h), bg_bgr, -1)
+            fitted = _fit_cover(photo_im, w - 4, h - 4) if photo_im is not None else None
+            if fitted is not None:
+                img[y + 2:y + h - 2, x + 2:x + w - 2] = fitted
+            else:
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                words = _ascii(empty_text).split(' ')
+                if len(words) >= 2:
+                    l1, l2 = ' '.join(words[:len(words) // 2]), ' '.join(words[len(words) // 2:])
+                    (w1, h1), _ = cv2.getTextSize(l1, font, 0.36, 1)
+                    (w2, _), _ = cv2.getTextSize(l2, font, 0.36, 1)
+                    cv2.putText(img, l1, (x + (w - w1) // 2, y + h // 2 - 4), font, 0.36, _bgr('#94a3b8'), 1, cv2.LINE_AA)
+                    cv2.putText(img, l2, (x + (w - w2) // 2, y + h // 2 + h1 + 4), font, 0.36, _bgr('#94a3b8'), 1, cv2.LINE_AA)
+                else:
+                    (w1, h1), _ = cv2.getTextSize(empty_text, font, 0.36, 1)
+                    cv2.putText(img, empty_text, (x + (w - w1) // 2, y + (h + h1) // 2), font, 0.36, _bgr('#94a3b8'), 1, cv2.LINE_AA)
+            cv2.rectangle(img, (x, y), (x + w, y + h), border_bgr, 2)
+            font_c = cv2.FONT_HERSHEY_SIMPLEX
+            (cw, _), _ = cv2.getTextSize(caption, font_c, 0.36, 1)
+            cv2.putText(img, caption, (x + max(0, (w - cw) // 2), y + h + 15), font_c, 0.36, cap_color, 1, cv2.LINE_AA)
+
+        def _fmt_date_human(d_str: str) -> str:
+            try:
+                dt = datetime.strptime(d_str, '%Y-%m-%d')
+                return dt.strftime('%a, %d %b %Y')
+            except Exception:
+                return d_str
+
+        # Filter attendance records and checkpoints to requested range
+        all_daily = journey.get('attendance_history_30d') or []
+        filtered_daily = [r for r in all_daily if s_date <= str(r.get('date', ''))[:10] <= e_date]
+        daily_by_date = {str(r.get('date', ''))[:10]: r for r in filtered_daily}
+
+        all_cps = journey.get('checkpoints') or []
+        filtered_cps = [cp for cp in all_cps if s_date <= str(cp.get('timestamp', ''))[:10] <= e_date]
+
+        # Summary KPIs (matches JourneyTimelineModal filterStats logic)
+        in_cnt = 0
+        out_cnt = 0
+        total_mins = 0
+        for rec in filtered_daily:
+            r_date = str(rec.get('date', ''))[:10]
+            day_cps = [c for c in all_cps if str(c.get('timestamp', '')).startswith(r_date)]
+            c_ins = sum(1 for c in day_cps if c.get('event_type') == 'IN')
+            c_outs = sum(1 for c in day_cps if c.get('event_type') == 'OUT')
+            in_cnt += max(int(rec.get('in_count') if rec.get('in_count') is not None else 1), c_ins or 1)
+            out_cnt += max(int(rec.get('out_count') if rec.get('out_count') is not None else (1 if rec.get('is_checkout_verified') else 0)), c_outs)
+            total_mins += int(rec.get('duration_minutes') or 0)
+
+        cp_in = sum(1 for c in filtered_cps if c.get('event_type') == 'IN')
+        cp_out = sum(1 for c in filtered_cps if c.get('event_type') == 'OUT')
+        if cp_in > 0 or cp_out > 0:
+            in_cnt = max(in_cnt, cp_in)
+            out_cnt = max(out_cnt, cp_out)
+
+        if s_date == e_date == today_str and journey.get('today_duration_str') and filtered_daily:
+            dur_str = _ascii(journey.get('today_duration_str'))
+        elif total_mins > 0:
+            dur_str = f"{total_mins // 60}h {total_mins % 60:02d}m"
+        elif filtered_cps:
+            dur_str = "< 15m"
+        else:
+            dur_str = "0h 00m"
+
+        # Group filtered checkpoints by date (latest date first, chronological inside day)
+        grouped = {}
+        for cp in filtered_cps:
+            d_k = str(cp.get('timestamp', ''))[:10] or 'Unknown'
+            grouped.setdefault(d_k, []).append(cp)
+        sorted_dates = sorted(grouped.keys(), reverse=True)
+
+        days_present = len(filtered_daily) if filtered_daily else len(sorted_dates)
+
+        MAX_RENDER_CPS = 40
+        total_cp_count = len(filtered_cps)
+        truncated_cps = False
+        day_sections = []
+        rendered_so_far = 0
+        for d_k in sorted_dates:
+            if rendered_so_far >= MAX_RENDER_CPS:
+                truncated_cps = True
+                break
+            raw_list = grouped[d_k]
+            rem = MAX_RENDER_CPS - rendered_so_far
+            if len(raw_list) > rem:
+                raw_list = raw_list[:rem]
+                truncated_cps = True
+            rendered_so_far += len(raw_list)
+
+            # Compute day transit gaps just like UI
+            prev_dt = None
+            prepared = []
+            for idx_d, cp in enumerate(raw_list):
+                t_gap = 0
+                try:
+                    cdt = datetime.fromisoformat(str(cp.get('timestamp', '')))
+                    if prev_dt is not None:
+                        t_gap = max(1, int(round((cdt - prev_dt).total_seconds() / 60.0)))
+                    prev_dt = cdt
+                except Exception:
+                    t_gap = int(cp.get('transit_mins') or 0)
+                prepared.append((idx_d + 1, cp, t_gap))
+            day_sections.append((d_k, prepared))
+
+        # Resolve profile photos (enrolled idx 0 + latest outfit crop)
+        enrolled_im = _decode_cv(self._get_employee_photo_bytes(emp_id, 0))
+        outfit_bytes = b""
+        for cp in reversed(filtered_cps or all_cps):
+            cid = cp.get('capture_id')
+            if cid:
+                b_raw, _, _ = self._get_captured_image_bytes(cid, img_type='body', employee_id=emp_id)
+                if b_raw:
+                    outfit_bytes = b_raw
+                    break
+            if cp.get('body_b64'):
+                outfit_bytes = self._decode_b64_to_bytes(cp.get('body_b64'))
+                if outfit_bytes:
+                    break
+        latest_outfit_im = _decode_cv(outfit_bytes)
+
+        # Layout constants (1080px crisp phone/WhatsApp width)
+        W = 1080
+        TOP_BAR_H = 66
+        PROFILE_H = 166
+        DAY_HDR_H = 44
+        CARD_H = 148
+        CARD_GAP = 12
+        FOOTER_H = 48
+
+        if day_sections:
+            body_h = 18
+            for _, items in day_sections:
+                body_h += DAY_HDR_H + 10 + len(items) * (CARD_H + CARD_GAP) + 8
+        else:
+            body_h = 150
+
+        H = TOP_BAR_H + PROFILE_H + body_h + FOOTER_H
+        canvas = np.full((H, W, 3), _bgr('#f1f5f9'), dtype=np.uint8)
+
+        font_b = cv2.FONT_HERSHEY_DUPLEX
+        font_r = cv2.FONT_HERSHEY_SIMPLEX
+
+        # 1. Top Navy Banner
+        cv2.rectangle(canvas, (0, 0), (W, TOP_BAR_H), _bgr('#0f172a'), -1)
+        org_label = _ascii(journey.get('org_id') or 'Medanta').upper()
+        cv2.putText(canvas, f"{org_label} - EMPLOYEE JOURNEY REPORT", (24, 41), font_b, 0.72, _bgr('#ffffff'), 2, cv2.LINE_AA)
+
+        range_text = _fmt_date_human(s_date) if s_date == e_date else f"{s_date} to {e_date}"
+        if filter_label:
+            range_tag = f"{_ascii(filter_label)} | {range_text}"
+        else:
+            range_tag = range_text
+        (rw, _), _ = cv2.getTextSize(range_tag, font_r, 0.48, 1)
+        cv2.putText(canvas, range_tag, (W - rw - 24, 29), font_r, 0.48, _bgr('#38bdf8'), 1, cv2.LINE_AA)
+        gen_str = f"Generated {get_ist_now().strftime('%d %b %Y, %I:%M %p IST')}"
+        (gw, _), _ = cv2.getTextSize(gen_str, font_r, 0.39, 1)
+        cv2.putText(canvas, gen_str, (W - gw - 24, 51), font_r, 0.39, _bgr('#94a3b8'), 1, cv2.LINE_AA)
+
+        # 2. Employee Profile Card
+        py0 = TOP_BAR_H
+        cv2.rectangle(canvas, (0, py0), (W, py0 + PROFILE_H), _bgr('#ffffff'), -1)
+        cv2.line(canvas, (0, py0 + PROFILE_H - 1), (W, py0 + PROFILE_H - 1), _bgr('#cbd5e1'), 1)
+
+        # Enrolled face photo (left)
+        _draw_tile(
+            canvas, 24, py0 + 18, 110, 110, enrolled_im,
+            _bgr('#0284c7'), _bgr('#e0f2fe'),
+            'ENROLLED', _bgr('#0369a1'), 'No Photo'
+        )
+
+        # Latest CCTV Outfit (right of profile card)
+        if latest_outfit_im is not None:
+            _draw_tile(
+                canvas, W - 118, py0 + 18, 92, 110, latest_outfit_im,
+                _bgr('#64748b'), _bgr('#f8fafc'),
+                'LATEST OUTFIT', _bgr('#475569'), 'No Outfit'
+            )
+            info_max_x = W - 140
+        else:
+            info_max_x = W - 28
+
+        ix = 154
+        emp_name = _ascii(journey.get('display_name') or journey.get('name') or emp_id)
+        id_txt = f"ID: {_ascii(emp_id)}"
+        (id_tw, _), _ = cv2.getTextSize(id_txt, font_r, 0.52, 2)
+        id_pill_w = id_tw + 24
+        name_draw = _trunc(emp_name, font_b, 0.85, 2, max(120, info_max_x - ix - id_pill_w - 20))
+        cv2.putText(canvas, name_draw, (ix, py0 + 48), font_b, 0.85, _bgr('#0f172a'), 2, cv2.LINE_AA)
+        (nw, _), _ = cv2.getTextSize(name_draw, font_b, 0.85, 2)
+
+        # Employee ID Pill prominently next to Name
+        _draw_pill(
+            canvas, ix + nw + 14, py0 + 25,
+            id_txt, _bgr('#e0f2fe'), _bgr('#0369a1'), border=_bgr('#7dd3fc'),
+            scale=0.52, thick=2, pad_x=12, height=28
+        )
+
+        dept = _ascii(journey.get('department') or 'Hospital Staff')
+        desig = _ascii(journey.get('designation') or 'Staff Member')
+        gender = _ascii(journey.get('gender') or 'Staff')
+        age = journey.get('age') or 30
+        sub_line = _trunc(f"{dept}  |  {desig}  |  {gender}, ~{age}y", font_r, 0.48, 1, info_max_x - ix)
+        cv2.putText(canvas, sub_line, (ix, py0 + 78), font_r, 0.48, _bgr('#475569'), 1, cv2.LINE_AA)
+
+        # Summary KPI pills row
+        ky = py0 + 102
+        kx = ix
+        kx += _draw_pill(canvas, kx, ky, f"{days_present} Days Present", _bgr('#eff6ff'), _bgr('#1d4ed8'), _bgr('#bfdbfe'), scale=0.45, thick=1, height=28) + 8
+        kx += _draw_pill(canvas, kx, ky, f"{in_cnt} Check-Ins", _bgr('#ecfdf5'), _bgr('#047857'), _bgr('#a7f3d0'), scale=0.45, thick=1, height=28) + 8
+        kx += _draw_pill(canvas, kx, ky, f"{out_cnt} Check-Outs", _bgr('#fffbeb'), _bgr('#b45309'), _bgr('#fde68a'), scale=0.45, thick=1, height=28) + 8
+        kx += _draw_pill(canvas, kx, ky, f"Duty: {dur_str}", _bgr('#f3e8ff'), _bgr('#7e22ce'), _bgr('#d8b4fe'), scale=0.45, thick=1, height=28) + 8
+        _draw_pill(canvas, kx, ky, f"{total_cp_count} Sightings", _bgr('#f1f5f9'), _bgr('#334155'), _bgr('#cbd5e1'), scale=0.45, thick=1, height=28)
+
+        # 3. Timeline Sections
+        cy = TOP_BAR_H + PROFILE_H + 18
+        matched_cache = {}
+
+        if not day_sections:
+            cv2.rectangle(canvas, (24, cy), (W - 24, cy + 96), _bgr('#ffffff'), -1)
+            cv2.rectangle(canvas, (24, cy), (W - 24, cy + 96), _bgr('#cbd5e1'), 1)
+            empty_msg = f"No camera sightings recorded for {range_text}."
+            (ew, _), _ = cv2.getTextSize(empty_msg, font_r, 0.56, 1)
+            cv2.putText(canvas, empty_msg, ((W - ew) // 2, cy + 56), font_r, 0.56, _bgr('#64748b'), 1, cv2.LINE_AA)
+            cy += 116
+        else:
+            for d_k, items in day_sections:
+                rec = daily_by_date.get(d_k, {})
+                d_label = "Today" if d_k == today_str else _fmt_date_human(d_k)
+                d_sub = _fmt_date_human(d_k) if d_k == today_str else d_k
+                d_ins = sum(1 for _, cp, _ in items if cp.get('event_type') == 'IN')
+                d_outs = sum(1 for _, cp, _ in items if cp.get('event_type') == 'OUT')
+                d_dur = _ascii(journey.get('today_duration_str')) if (d_k == today_str and journey.get('today_duration_str')) else _ascii(rec.get('duration_str') or '')
+                if not d_dur and rec.get('duration_minutes'):
+                    dm = int(rec.get('duration_minutes') or 0)
+                    d_dur = f"{dm // 60}h {dm % 60:02d}m"
+
+                # Day Section Header Strip
+                cv2.rectangle(canvas, (24, cy), (W - 24, cy + DAY_HDR_H), _bgr('#e2e8f0'), -1)
+                cv2.rectangle(canvas, (24, cy), (30, cy + DAY_HDR_H), _bgr('#0284c7'), -1)
+                cv2.putText(canvas, f"{d_label}  ({d_sub})  -  {len(items)} Sightings", (42, cy + 28), font_b, 0.56, _bgr('#0f172a'), 1, cv2.LINE_AA)
+
+                rx = W - 36
+                if d_dur:
+                    (dw, _), _ = cv2.getTextSize(f"Duty: {d_dur}", font_r, 0.45, 1)
+                    rx -= (dw + 20)
+                    _draw_pill(canvas, rx, cy + 9, f"Duty: {d_dur}", _bgr('#f3e8ff'), _bgr('#7e22ce'), height=26)
+                    rx -= 8
+                (ow, _), _ = cv2.getTextSize(f"{d_outs} Out", font_r, 0.45, 1)
+                rx -= (ow + 20)
+                _draw_pill(canvas, rx, cy + 9, f"{d_outs} Out", _bgr('#fffbeb'), _bgr('#b45309'), height=26)
+                rx -= 8
+                (iw_t, _), _ = cv2.getTextSize(f"{d_ins} In", font_r, 0.45, 1)
+                rx -= (iw_t + 20)
+                _draw_pill(canvas, rx, cy + 9, f"{d_ins} In", _bgr('#ecfdf5'), _bgr('#047857'), height=26)
+
+                cy += DAY_HDR_H + 10
+
+                # Vertical timeline guide line
+                if len(items) > 1:
+                    first_mid = cy + 38
+                    last_mid = cy + (len(items) - 1) * (CARD_H + CARD_GAP) + 38
+                    cv2.line(canvas, (44, first_mid), (44, last_mid), _bgr('#cbd5e1'), 2)
+
+                for seq_idx, cp, transit_mins in items:
+                    ev = str(cp.get('event_type') or 'TRANSIT').upper()
+                    is_exit = (ev == 'OUT')
+                    is_entry = (ev == 'IN')
+                    is_manual = bool(cp.get('is_manual') or cp.get('photo_b64') == 'MANUAL_OVERRIDE')
+
+                    dot_color = _bgr('#f59e0b') if is_exit else (_bgr('#10b981') if is_entry else _bgr('#0284c7'))
+                    cv2.circle(canvas, (44, cy + 38), 15, dot_color, -1)
+                    cv2.circle(canvas, (44, cy + 38), 15, _bgr('#ffffff'), 2)
+                    idx_txt = str(seq_idx)
+                    (itw, ith), _ = cv2.getTextSize(idx_txt, font_b, 0.48, 1)
+                    cv2.putText(canvas, idx_txt, (44 - itw // 2, cy + 38 + ith // 2), font_b, 0.48, _bgr('#ffffff'), 1, cv2.LINE_AA)
+
+                    # Checkpoint card box
+                    cx0, cx1 = 72, W - 24
+                    cv2.rectangle(canvas, (cx0, cy), (cx1, cy + CARD_H), _bgr('#ffffff'), -1)
+                    cv2.rectangle(canvas, (cx0, cy), (cx1, cy + CARD_H), _bgr('#cbd5e1'), 1)
+
+                    # Right side 3 photos: CAPTURED (96x96), MATCHED (96x96), OUTFIT (74x96)
+                    # Total right block width ~ 96 + 10 + 96 + 10 + 74 = 286px -> starts at x = 744
+                    tx_cap = cx1 - 298
+                    tx_mat = tx_cap + 106
+                    tx_out = tx_mat + 106
+                    ty_img = cy + 16
+
+                    if is_manual:
+                        cv2.rectangle(canvas, (tx_cap, ty_img), (cx1 - 16, ty_img + 96), _bgr('#eff6ff'), -1)
+                        cv2.rectangle(canvas, (tx_cap, ty_img), (cx1 - 16, ty_img + 96), _bgr('#3b82f6'), 2)
+                        mo = "ADMIN MANUAL OVERRIDE"
+                        (mw, _), _ = cv2.getTextSize(mo, font_r, 0.46, 1)
+                        cv2.putText(canvas, mo, (tx_cap + (cx1 - 16 - tx_cap - mw) // 2, ty_img + 52), font_r, 0.46, _bgr('#1d4ed8'), 1, cv2.LINE_AA)
+                    else:
+                        cap_id = cp.get('capture_id')
+                        m_idx = int(cp.get('matched_photo_idx') or 0)
+                        if m_idx not in matched_cache:
+                            matched_cache[m_idx] = _decode_cv(self._get_employee_photo_bytes(emp_id, m_idx))
+                        mat_im = matched_cache[m_idx]
+
+                        cap_bytes = b""
+                        body_bytes = b""
+                        if cap_id:
+                            cap_bytes, _, _ = self._get_captured_image_bytes(cap_id, img_type='face', employee_id=emp_id)
+                            body_bytes, _, _ = self._get_captured_image_bytes(cap_id, img_type='body', employee_id=emp_id)
+                        if not cap_bytes and cp.get('face_b64'):
+                            cap_bytes = self._decode_b64_to_bytes(cp.get('face_b64'))
+                        if not cap_bytes and cp.get('photo_b64') and cp.get('photo_b64') != 'MANUAL_OVERRIDE':
+                            cap_bytes = self._decode_b64_to_bytes(cp.get('photo_b64'))
+                        if not body_bytes and cp.get('body_b64'):
+                            body_bytes = self._decode_b64_to_bytes(cp.get('body_b64'))
+
+                        cap_im = _decode_cv(cap_bytes)
+                        out_im = _decode_cv(body_bytes)
+
+                        _draw_tile(canvas, tx_cap, ty_img, 96, 96, cap_im, _bgr('#0284c7'), _bgr('#e0f2fe'), 'CAPTURED', _bgr('#0369a1'), 'No Crop')
+                        _draw_tile(canvas, tx_mat, ty_img, 96, 96, mat_im, _bgr('#059669'), _bgr('#ecfdf5'), 'MATCHED', _bgr('#047857'), 'No Ref')
+                        _draw_tile(canvas, tx_out, ty_img, 76, 96, out_im, _bgr('#94a3b8'), _bgr('#f8fafc'), 'OUTFIT', _bgr('#64748b'), 'No Body')
+
+                    # Left text info inside card
+                    text_x = cx0 + 18
+                    text_max_x = tx_cap - 16
+                    cam_name = _ascii(cp.get('camera_name') or cp.get('camera_id') or 'Camera')
+                    badge_txt = 'CHECK-OUT (EXIT)' if is_exit else ('CHECK-IN (ENTRY)' if is_entry else 'INWARDS SPOTTED')
+                    badge_bg = _bgr('#fef3c7') if is_exit else (_bgr('#ecfdf5') if is_entry else _bgr('#e0f2fe'))
+                    badge_fg = _bgr('#b45309') if is_exit else (_bgr('#047857') if is_entry else _bgr('#0369a1'))
+
+                    (bw_est, _), _ = cv2.getTextSize(badge_txt, font_r, 0.42, 1)
+                    cam_draw = _trunc(cam_name, font_b, 0.58, 1, text_max_x - text_x - bw_est - 32)
+                    cv2.putText(canvas, cam_draw, (text_x, cy + 33), font_b, 0.58, _bgr('#0f172a'), 1, cv2.LINE_AA)
+                    (cw_draw, _), _ = cv2.getTextSize(cam_draw, font_b, 0.58, 1)
+                    _draw_pill(canvas, text_x + cw_draw + 12, cy + 14, badge_txt, badge_bg, badge_fg, scale=0.40, thick=1, pad_x=8, height=22)
+
+                    loc_str = _trunc(f"Location: {_ascii(cp.get('location') or 'Hospital Zone')}", font_r, 0.45, 1, text_max_x - text_x)
+                    cv2.putText(canvas, loc_str, (text_x, cy + 61), font_r, 0.45, _bgr('#475569'), 1, cv2.LINE_AA)
+
+                    t_disp = _ascii(cp.get('time_display') or str(cp.get('timestamp') or '').replace('T', ' ').split('.')[0])
+                    dwell_m = int(cp.get('dwell_mins') or 1)
+                    dwell_txt = f"{dwell_m} mins" if dwell_m > 1 else "< 1 min"
+                    cv2.putText(canvas, f"Time: {t_disp}    |    Station Dwell: {dwell_txt}", (text_x, cy + 90), font_r, 0.48, _bgr('#0f172a'), 1, cv2.LINE_AA)
+
+                    conf_val = cp.get('confidence', 98.5)
+                    if seq_idx == 1:
+                        transit_pill = ("Day Arrival - Check-In", _bgr('#ecfdf5'), _bgr('#047857'))
+                    elif transit_mins > 0:
+                        transit_pill = (f"Transit Gap: {transit_mins} mins", _bgr('#f1f5f9'), _bgr('#475569'))
+                    else:
+                        transit_pill = ("Same Minute Sighting", _bgr('#f1f5f9'), _bgr('#475569'))
+                    pw_t = _draw_pill(canvas, text_x, cy + 106, transit_pill[0], transit_pill[1], transit_pill[2], scale=0.42, height=24)
+                    _draw_pill(canvas, text_x + pw_t + 10, cy + 106, f"Biometric Match: {conf_val}%", _bgr('#eff6ff'), _bgr('#1d4ed8'), scale=0.42, height=24)
+
+                    cy += CARD_H + CARD_GAP
+
+                cy += 8
+
+        # 4. Footer
+        fy = H - FOOTER_H
+        cv2.rectangle(canvas, (0, fy), (W, H), _bgr('#0f172a'), -1)
+        foot_l = f"Employee ID: {emp_id}  |  Name: {emp_name}  |  Verified via Multi-Camera CCTV"
+        if truncated_cps:
+            foot_l = f"Showing first {MAX_RENDER_CPS} of {total_cp_count} sightings  |  {foot_l}"
+        foot_l = _trunc(foot_l, font_r, 0.42, 1, W - 48)
+        cv2.putText(canvas, foot_l, (24, fy + 30), font_r, 0.42, _bgr('#cbd5e1'), 1, cv2.LINE_AA)
+
+        ok_enc, buf = cv2.imencode('.jpg', canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if not ok_enc:
+            return None, None
+
+        safe_id = re.sub(r'[^A-Za-z0-9_-]+', '_', emp_id).strip('_') or 'employee'
+        date_slug = s_date if s_date == e_date else f"{s_date}_to_{e_date}"
+        filename = f"{safe_id}_{date_slug}_journey.jpg"
+        return buf.tobytes(), filename
+
     def add_to_blacklist(self, person_id_or_photo: str, name: str, reason: str, is_photo: bool = False):
         now_iso = get_ist_iso()
         bl_id = f"BLK-{uuid.uuid4().hex[:8].upper()}"
@@ -10495,6 +10966,7 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(payload)))
         self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Expose-Headers', 'Content-Disposition')
         self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.end_headers()
         try:
@@ -10509,6 +10981,7 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
         if filename:
             self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
         self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Expose-Headers', 'Content-Disposition')
         self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.end_headers()
         try:
@@ -10711,6 +11184,24 @@ class FaceTrackerHandler(BaseHTTPRequestHandler):
             if journey:
                 return self.send_json(200, journey)
             return self.send_json(404, {'error': 'Journey not found'})
+
+        if path in ('/api/visitors/journey/export', '/api/employees/journey/export'):
+            params = urllib.parse.parse_qs(parsed.query)
+            visitor_id = params.get('visitor_id', [''])[0] or params.get('employee_id', [''])[0]
+            if not visitor_id:
+                return self.send_json(400, {'error': 'Missing visitor_id or employee_id'})
+            start_date = params.get('start_date', [None])[0]
+            end_date = params.get('end_date', [None])[0]
+            filter_label = params.get('filter_label', [None])[0]
+            jpg_bytes, filename = tracker.render_employee_journey_card_jpeg(
+                visitor_id=visitor_id,
+                start_date=start_date,
+                end_date=end_date,
+                filter_label=filter_label
+            )
+            if not jpg_bytes:
+                return self.send_json(404, {'error': 'Journey not found'})
+            return self.send_binary(200, jpg_bytes, 'image/jpeg', filename)
 
         if path.startswith('/api/captured-image/'):
             cap_id = urllib.parse.unquote(path.split('/api/captured-image/', 1)[1].split('/', 1)[0]).strip()

@@ -123,8 +123,51 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
   const [isSavingName, setIsSavingName] = useState(false);
   const [actionNotice, setActionNotice] = useState(null);
   const [isPhotoLoading, setIsPhotoLoading] = useState(false);
+  const [isDownloadingJourney, setIsDownloadingJourney] = useState(false);
   const addFileInputRef = React.useRef(null);
   const replaceFileInputRef = React.useRef(null);
+
+  const handleDownloadJourney = async () => {
+    const targetId = journey?.employee_id || journey?.visitor_id || visitorId;
+    if (!targetId || isDownloadingJourney) return;
+    setIsDownloadingJourney(true);
+    try {
+      const params = new URLSearchParams({
+        employee_id: String(targetId),
+        start_date: dateRange?.start || getTodayDateStr(),
+        end_date: dateRange?.end || dateRange?.start || getTodayDateStr(),
+        filter_label: dateRange?.label || 'Today'
+      });
+      const res = await fetch(`/api/employees/journey/export?${params.toString()}`);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get('Content-Disposition') || '';
+      const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+      const dateSlug = (dateRange?.start === dateRange?.end)
+        ? (dateRange?.start || getTodayDateStr())
+        : `${dateRange?.start || getTodayDateStr()}_to_${dateRange?.end || getTodayDateStr()}`;
+      const fallbackName = `${String(targetId).replace(/[^A-Za-z0-9_-]+/g, '_')}_${dateSlug}_journey.jpg`;
+      const filename = fnMatch ? fnMatch[1] : fallbackName;
+
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+      setActionNotice({ type: 'success', text: `✓ Downloaded journey card (${filename})` });
+      setTimeout(() => setActionNotice(null), 3500);
+    } catch (err) {
+      setActionNotice({ type: 'error', text: err.message || 'Failed to download journey image' });
+    } finally {
+      setIsDownloadingJourney(false);
+    }
+  };
 
   const handleSaveName = async () => {
     const trimmed = (nameDraft || '').trim();
@@ -727,6 +770,35 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onDel
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button
+              type="button"
+              onClick={handleDownloadJourney}
+              disabled={isDownloadingJourney || loading || !journey}
+              title={`Download ${dateRange?.label || 'Today'} journey card with Employee ID & photos (WhatsApp-ready JPG)`}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '7px 14px',
+                borderRadius: '8px',
+                border: '1px solid #0284c7',
+                backgroundColor: isDownloadingJourney ? '#38bdf8' : '#0284c7',
+                color: '#ffffff',
+                fontSize: '12px',
+                fontWeight: '700',
+                cursor: (isDownloadingJourney || loading || !journey) ? 'wait' : 'pointer',
+                opacity: (loading || !journey) ? 0.6 : 1,
+                boxShadow: '0 2px 4px rgba(2, 132, 199, 0.2)'
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>{isDownloadingJourney ? 'Generating...' : 'Download Journey'}</span>
+            </button>
+
             {isEnrolled && (
               <button
                 type="button"
